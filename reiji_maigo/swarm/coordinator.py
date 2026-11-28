@@ -17,8 +17,13 @@ When no LLM runner is configured (e.g. missing ``REIJI_FLASH_API_KEY`` /
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import ctypes
+from datetime import datetime, timezone
+import json
 import os
+from pathlib import Path
 import threading
+import time
 from typing import TYPE_CHECKING, Any
 
 from reiji_maigo.swarm.archivist import (
@@ -137,6 +142,145 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+_CURATE_STATE_FILENAME = "swarm_curate_state.json"
+_CURATE_LOCK_FILENAME = "swarm_curate.lock"
+_CURATE_LOCK_STALE_SEC = 600.0
+
+
+def _parse_iso_to_epoch(now_iso: str | None) -> tuple[float, str]:
+    if now_iso is not None and str(now_iso).strip():
+        raw = str(now_iso).strip()
+        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp(), raw
+    now_dt = datetime.now(timezone.utc)
+    return now_dt.timestamp(), now_dt.isoformat()
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            kernel32 = ctypes.windll.kernel32
+            process_query_limited = 0x1000
+            still_active = 259
+            handle = kernel32.OpenProcess(process_query_limited, False, int(pid))
+            if not handle:
+                err = kernel32.GetLastError()
+                # ERROR_ACCESS_DENIED (5) means process exists but we lack query rights.
+                return err == 5
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == still_active
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _is_curate_lock_stale(lock_path: Path, *, stale_sec: float = _CURATE_LOCK_STALE_SEC) -> bool:
+    if not lock_path.exists():
+        return True
+    now_wall = time.time()
+    created_epoch: float | None = None
+    pid: int | None = None
+    try:
+        raw = lock_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if isinstance(data, Mapping):
+            raw_epoch = data.get("created_epoch")
+            if isinstance(raw_epoch, (int, float)) and not isinstance(raw_epoch, bool):
+                created_epoch = float(raw_epoch)
+            raw_pid = data.get("pid")
+            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool):
+                pid = raw_pid
+    except Exception:
+        pass
+    if created_epoch is None:
+        try:
+            created_epoch = float(lock_path.stat().st_mtime)
+        except OSError:
+            return True
+    if now_wall - created_epoch >= stale_sec:
+        return True
+    if pid is not None and not _is_pid_alive(pid):
+        return True
+    return False
+
+
+def _acquire_curate_lock(lock_path: Path, *, stale_sec: float = _CURATE_LOCK_STALE_SEC) -> bool:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {"pid": os.getpid(), "created_epoch": round(time.time(), 3)},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    for _ in range(2):
+        try:
+            fd = os.open(os.fspath(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            return True
+        except FileExistsError:
+            if not _is_curate_lock_stale(lock_path, stale_sec=stale_sec):
+                return False
+            try:
+                lock_path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return False
+    return False
+
+
+def _release_curate_lock(lock_path: Path) -> None:
+    try:
+        raw = lock_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if isinstance(data, Mapping) and data.get("pid") not in (None, os.getpid()):
+            return
+    except FileNotFoundError:
+        return
+    except Exception:
+        pass
+    try:
+        lock_path.unlink()
+    except OSError:
+        pass
+
+
+def _load_curate_state(state_path: Path) -> dict[str, Any]:
+    if not state_path.is_file():
+        return {}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return dict(data) if isinstance(data, Mapping) else {}
+    except Exception:
+        return {}
+
+
+def _save_curate_state(state_path: Path, state: Mapping[str, Any]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_path.with_name(f"{state_path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(dict(state), ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, state_path)
 
 
 class SwarmCoordinator:
@@ -297,6 +441,160 @@ class SwarmCoordinator:
         if self._async_worker is not None:
             self._async_worker.flush(timeout=5.0)
         return self._archivist.curate_midnight(now_iso=now_iso)
+
+    def _count_undigested_turns(self) -> tuple[int, int]:
+        watermark = int(self._scribe_caps.get_watermark(DEFAULT_WATERMARK_KEY))
+        with self._engine.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM raw_turns WHERE turn_id > ?",
+                (watermark,),
+            ).fetchone()
+        undigested = int(row["cnt"]) if row is not None else 0
+        return watermark, undigested
+
+    def auto_curate(
+        self,
+        *,
+        min_undigested: int = 12,
+        max_batches: int = 2,
+        scribe_cooldown_sec: float = 300.0,
+        midnight_cooldown_sec: float = 43200.0,
+        force: bool = False,
+        now_iso: str | None = None,
+    ) -> dict[str, Any]:
+        """Throttled, single-instance auto-curation for Scribe backlog and midnight triage."""
+        if isinstance(min_undigested, bool) or not isinstance(min_undigested, int) or min_undigested < 0:
+            raise ValueError("min_undigested must be a non-negative int")
+        if isinstance(max_batches, bool) or not isinstance(max_batches, int) or max_batches < 1:
+            raise ValueError("max_batches must be an int >= 1")
+        if (
+            isinstance(scribe_cooldown_sec, bool)
+            or not isinstance(scribe_cooldown_sec, (int, float))
+            or scribe_cooldown_sec < 0
+        ):
+            raise ValueError("scribe_cooldown_sec must be a non-negative number")
+        if (
+            isinstance(midnight_cooldown_sec, bool)
+            or not isinstance(midnight_cooldown_sec, (int, float))
+            or midnight_cooldown_sec < 0
+        ):
+            raise ValueError("midnight_cooldown_sec must be a non-negative number")
+
+        if not self.is_configured:
+            return {"ok": True, "skipped": True, "reason": "runner_unconfigured"}
+
+        home = Path(self._engine.home)
+        lock_path = home / _CURATE_LOCK_FILENAME
+        state_path = home / _CURATE_STATE_FILENAME
+
+        if not _acquire_curate_lock(lock_path):
+            return {"ok": True, "skipped": True, "reason": "locked"}
+
+        started = time.monotonic()
+        try:
+            now_epoch, effective_now_iso = _parse_iso_to_epoch(now_iso)
+            state = _load_curate_state(state_path)
+            watermark_before, undigested_before = self._count_undigested_turns()
+
+            last_scribe_epoch = _safe_float(state.get("last_scribe_epoch"), 0.0)
+            scribe_elapsed = (now_epoch - last_scribe_epoch) if last_scribe_epoch > 0 else float("inf")
+            scribe_in_cooldown = (
+                (not force)
+                and (scribe_cooldown_sec > 0)
+                and (scribe_elapsed < float(scribe_cooldown_sec))
+            )
+            scribe_threshold_met = (undigested_before >= min_undigested) or (force and undigested_before > 0)
+            should_run_scribe = scribe_threshold_met and (not scribe_in_cooldown)
+
+            batches_run = 0
+            turns_digested = 0
+            created_ids: list[str] = []
+            updated_ids: list[str] = []
+            watermark_after = watermark_before
+
+            if should_run_scribe:
+                for _ in range(max_batches):
+                    report = self.run_scribe_now(now_iso=now_iso)
+                    batches_run += 1
+                    turns_digested += int(report.turns_digested)
+                    created_ids.extend(report.created_ids)
+                    updated_ids.extend(report.updated_ids)
+                    watermark_after = int(report.watermark_after)
+                    _, remaining = self._count_undigested_turns()
+                    if report.turns_digested <= 0 or remaining <= 0:
+                        break
+                state["last_scribe_epoch"] = round(now_epoch, 3)
+                state["last_scribe_iso"] = effective_now_iso
+                state["last_watermark"] = watermark_after
+
+            last_midnight_epoch = _safe_float(state.get("last_midnight_epoch"), 0.0)
+            midnight_elapsed = (now_epoch - last_midnight_epoch) if last_midnight_epoch > 0 else float("inf")
+            midnight_due = force or (midnight_elapsed >= float(midnight_cooldown_sec))
+
+            midnight_ran = False
+            midnight_summary: dict[str, Any] | None = None
+            if midnight_due:
+                triage = self._archivist_caps.plan_midnight_triage(now_iso=now_iso)
+                has_triage_work = isinstance(triage, Mapping) and any(bool(items) for items in triage.values())
+                if has_triage_work:
+                    arch_report = self.run_midnight_archivist(now_iso=now_iso)
+                    midnight_ran = True
+                    midnight_summary = {
+                        "dropped_micro": len(arch_report.dropped_micro),
+                        "compacted_events": len(arch_report.compacted_events),
+                        "archived_cards": len(arch_report.archived_cards),
+                        "hibernated_cards": len(arch_report.hibernated_cards),
+                        "superseded_cards": len(arch_report.superseded_cards),
+                        "revoked_cards": len(arch_report.revoked_cards),
+                        "backfilled_cards": len(arch_report.backfilled_cards),
+                        "elapsed_ms": int(arch_report.elapsed_ms),
+                    }
+                    state["last_midnight_epoch"] = round(now_epoch, 3)
+                    state["last_midnight_iso"] = effective_now_iso
+
+            watermark_final, undigested_after = self._count_undigested_turns()
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+
+            if batches_run == 0 and not midnight_ran:
+                if (not force) and (undigested_before < min_undigested):
+                    reason = "below_threshold"
+                elif scribe_in_cooldown:
+                    reason = "cooldown"
+                else:
+                    reason = "nothing_to_curate"
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": reason,
+                    "undigested_before": undigested_before,
+                    "undigested_after": undigested_after,
+                    "watermark_before": watermark_before,
+                    "watermark_after": watermark_final,
+                    "scribe_batches": 0,
+                    "turns_digested": 0,
+                    "midnight_ran": False,
+                    "elapsed_ms": elapsed_ms,
+                }
+
+            _save_curate_state(state_path, state)
+            return {
+                "ok": True,
+                "skipped": False,
+                "reason": "curated",
+                "undigested_before": undigested_before,
+                "undigested_after": undigested_after,
+                "watermark_before": watermark_before,
+                "watermark_after": watermark_final,
+                "scribe_batches": batches_run,
+                "turns_digested": turns_digested,
+                "created_ids": created_ids,
+                "updated_ids": updated_ids,
+                "midnight_ran": midnight_ran,
+                "midnight_summary": midnight_summary,
+                "elapsed_ms": elapsed_ms,
+            }
+        finally:
+            _release_curate_lock(lock_path)
 
     def close(self, *, flush: bool = True, timeout: float | None = 5.0) -> None:
         """Gracefully stop the background AsyncScribeWorker if running."""

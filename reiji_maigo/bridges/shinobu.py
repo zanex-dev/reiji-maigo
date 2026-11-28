@@ -6,8 +6,11 @@ Never imports ``shinobu_core`` at module top level so ``reiji_maigo`` stays
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+import copy
+from dataclasses import dataclass, fields as dataclass_fields, is_dataclass
 import json
+import os
 from pathlib import Path
 from typing import Any, Callable
 
@@ -86,6 +89,8 @@ class ReijiShinobuPlugin:
         coordinator: SwarmCoordinator | None = None,
         async_scribe: bool = False,
         debounce_sec: float = 2.0,
+        load_plugins: bool = True,
+        prefer_global_home: bool = False,
     ) -> None:
         self._home: Path | str | None = home
         self._db_path: Path | str | None = db_path
@@ -98,19 +103,25 @@ class ReijiShinobuPlugin:
         self._owns_coordinator: bool = coordinator is None
         self._async_scribe: bool = bool(async_scribe)
         self._debounce_sec: float = float(debounce_sec)
+        self._load_plugins: bool = bool(load_plugins)
+        self._prefer_global_home: bool = bool(prefer_global_home)
 
     def get_engine(self, kernel: Any = None) -> ReijiMemoryEngine:
         """Lazily initialize or return the bound ReijiMemoryEngine."""
         if self._engine is None:
             resolved_home = self._home
-            if resolved_home is None and kernel is not None:
-                kernel_home = getattr(kernel, "home", None)
-                if kernel_home is not None:
-                    resolved_home = Path(kernel_home) / "reiji_maigo"
+            env_home = os.environ.get("REIJI_MAIGO_HOME", "").strip()
+            if resolved_home is None and not env_home:
+                if self._prefer_global_home:
+                    resolved_home = Path.home() / ".reiji_maigo"
+                elif kernel is not None:
+                    kernel_home = getattr(kernel, "home", None)
+                    if kernel_home is not None:
+                        resolved_home = Path(kernel_home) / "reiji_maigo"
             self._engine = ReijiMemoryEngine(
                 home=resolved_home,
                 db_path=self._db_path,
-                load_plugins=False,
+                load_plugins=self._load_plugins,
             )
             self._owns_engine = True
         return self._engine
@@ -551,17 +562,100 @@ class ReijiShinobuPlugin:
         parser.set_defaults(func=_dispatch)
         return parser
 
+    def inject_trailing_memory(
+        self,
+        messages: list[dict[str, Any]] | tuple[dict[str, Any], ...] | Any,
+        *,
+        query: str | None = None,
+        domain: str | None = None,
+        top_k: int = 2,
+        include_pool: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Deep-copy messages and append a trailing memory block without mutating L0 prefix."""
+        copied: list[dict[str, Any]] = copy.deepcopy(list(messages or []))
+        engine = self.get_engine()
+
+        effective_query = ""
+        if query is not None:
+            effective_query = str(query).strip()
+        else:
+            for msg in reversed(copied):
+                if (
+                    isinstance(msg, Mapping)
+                    and msg.get("role") == "user"
+                    and msg.get("name") != "reiji_memory"
+                    and isinstance(msg.get("content"), str)
+                    and msg["content"].strip()
+                ):
+                    effective_query = msg["content"].strip()
+                    break
+
+        sections: list[str] = []
+        if include_pool:
+            snapshot = engine.pool_snapshot(include_undigested=True).strip()
+            if snapshot and snapshot not in ("[ActivePool]", "[ActivePool]\n(empty)"):
+                sections.append(snapshot)
+
+        effective_top_k = max(0, int(top_k))
+        if effective_query and effective_top_k > 0:
+            try:
+                hits = engine.hybrid_recall(
+                    effective_query,
+                    domain=domain,
+                    top_k=effective_top_k,
+                )
+            except Exception:
+                hits = []
+            card_lines = _format_hybrid_recall_lines(hits)
+            if card_lines:
+                sections.append("[RecalledMemory]\n" + "\n".join(card_lines))
+
+        if sections:
+            copied.append(
+                {
+                    "role": "user",
+                    "name": "reiji_memory",
+                    "content": "\n\n".join(sections),
+                    "metadata": {
+                        "source": "reiji_maigo",
+                        "kind": "trailing_memory",
+                    },
+                }
+            )
+        return copied
+
     def register_hooks(self, bus: Any) -> list[Any]:
-        """Attach turn-recording, snapshot, Scribe, and Archivist hooks onto a host HookBus."""
+        """Attach turn-recording, snapshot, trailing-memory, Scribe, and Archivist hooks onto a host HookBus."""
         engine = self.get_engine()
         coordinator = self.get_coordinator()
 
         def _extract_data(payload: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
-            if isinstance(payload, dict):
-                merged = dict(payload)
-                merged.update(kwargs)
-                return merged
-            return dict(kwargs)
+            return _extract_event_data(payload, kwargs)
+
+        def _on_before_turn(payload: Any = None, **kwargs: Any) -> list[dict[str, Any]] | None:
+            data = _extract_data(payload, kwargs)
+            raw_messages = data.get("messages")
+            if not isinstance(raw_messages, (list, tuple)):
+                return None
+            query = data.get("query") or data.get("user_message") or data.get("prompt")
+            if query is not None and not isinstance(query, str):
+                query = str(query)
+            domain = data.get("domain")
+            if domain is not None and not isinstance(domain, str):
+                domain = None
+            raw_top_k = data.get("top_k", 2)
+            try:
+                top_k = int(raw_top_k)
+            except (TypeError, ValueError):
+                top_k = 2
+            include_pool = bool(data.get("include_pool", True))
+            return self.inject_trailing_memory(
+                raw_messages,
+                query=query,
+                domain=domain,
+                top_k=top_k,
+                include_pool=include_pool,
+            )
 
         def _on_turn_recorded(payload: Any = None, **kwargs: Any) -> int | None:
             data = _extract_data(payload, kwargs)
@@ -683,8 +777,10 @@ class ReijiShinobuPlugin:
         hook_bindings = (
             ("reiji.turn.recorded", _on_turn_recorded),
             ("reiji.session.start", _on_session_start),
+            ("before_turn", _on_before_turn),
             ("done", _on_done),
             ("episode_consolidated", _on_episode_consolidated),
+            ("episode_archived", _on_episode_consolidated),
         )
 
         registrations: list[Any] = []
@@ -697,6 +793,83 @@ class ReijiShinobuPlugin:
         return registrations
 
 
+def _extract_event_data(payload: Any, kwargs: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Unpack Mapping, Event-like `.payload` objects, or dataclass instances while preserving top-level metadata."""
+    merged: dict[str, Any] = {}
+    if isinstance(payload, Mapping):
+        merged.update(payload)
+    elif payload is not None:
+        inner_payload = getattr(payload, "payload", None)
+        if isinstance(inner_payload, Mapping):
+            merged.update(inner_payload)
+            if is_dataclass(payload) and not isinstance(payload, type):
+                for field_info in dataclass_fields(payload):
+                    if field_info.name == "payload":
+                        continue
+                    val = getattr(payload, field_info.name, None)
+                    if val not in (None, "") and (
+                        field_info.name not in merged or merged[field_info.name] in (None, "")
+                    ):
+                        merged[field_info.name] = val
+            else:
+                for attr in ("episode_id", "ts", "kind"):
+                    val = getattr(payload, attr, None)
+                    if val not in (None, "") and (attr not in merged or merged[attr] in (None, "")):
+                        merged[attr] = val
+        elif is_dataclass(payload) and not isinstance(payload, type):
+            for field_info in dataclass_fields(payload):
+                merged[field_info.name] = getattr(payload, field_info.name)
+    if kwargs:
+        merged.update(kwargs)
+    return merged
+
+
+def _format_hybrid_recall_lines(hits: Any) -> list[str]:
+    """Format hybrid_recall hits (dict entries or MemoryCard instances) into compact summary lines."""
+    if not hits:
+        return []
+    lines: list[str] = []
+    for item in hits:
+        card_dict: dict[str, Any] | None = None
+        warning = ""
+        if isinstance(item, Mapping):
+            inner = item.get("card")
+            if isinstance(inner, Mapping):
+                card_dict = dict(inner)
+            elif hasattr(inner, "to_dict") and callable(inner.to_dict):
+                card_dict = dict(inner.to_dict())
+            else:
+                card_dict = dict(item)
+            if item.get("foresight_warning"):
+                warning = str(item["foresight_warning"]).strip()
+        elif hasattr(item, "to_dict") and callable(item.to_dict):
+            card_dict = dict(item.to_dict())
+        if not card_dict:
+            continue
+        cid = str(card_dict.get("card_id") or "").strip()
+        dom = str(card_dict.get("domain") or "").strip()
+        title = str(card_dict.get("title") or "").strip()
+        if not (cid or title):
+            continue
+        header = f"- [{dom}] {title}" if dom else f"- {title}"
+        if cid:
+            header += f" ({cid})"
+        details: list[str] = []
+        state = card_dict.get("state")
+        if isinstance(state, Mapping) and state:
+            state_summary = json.dumps(dict(state), ensure_ascii=False, sort_keys=True)
+            if len(state_summary) > 180:
+                state_summary = state_summary[:177] + "..."
+            details.append(f"state={state_summary}")
+        foresight_note = str(card_dict.get("foresight_note") or "").strip()
+        if foresight_note:
+            details.append(f"foresight={foresight_note}")
+        if warning:
+            details.append(warning)
+        lines.append(f"{header}: " + "; ".join(details) if details else header)
+    return lines
+
+
 def create_plugin(
     home: Path | str | None = None,
     *,
@@ -706,6 +879,8 @@ def create_plugin(
     coordinator: SwarmCoordinator | None = None,
     async_scribe: bool = False,
     debounce_sec: float = 2.0,
+    load_plugins: bool = True,
+    prefer_global_home: bool = False,
 ) -> ReijiShinobuPlugin:
     """Factory creating a standalone, duck-typed Reiji-Maigo plugin for ShinobuKernel."""
     return ReijiShinobuPlugin(
@@ -716,6 +891,8 @@ def create_plugin(
         coordinator=coordinator,
         async_scribe=async_scribe,
         debounce_sec=debounce_sec,
+        load_plugins=load_plugins,
+        prefer_global_home=prefer_global_home,
     )
 
 

@@ -247,6 +247,31 @@ def _cmd_swarm(engine: ReijiMemoryEngine, args: argparse.Namespace) -> int:
                 )
             return 0
 
+        if action == "auto-curate":
+            result = coordinator.auto_curate(
+                min_undigested=int(getattr(args, "min_undigested", 12)),
+                max_batches=int(getattr(args, "max_batches", 2)),
+                force=bool(getattr(args, "force", False)),
+                now_iso=getattr(args, "now_iso", None),
+            )
+            if args.json:
+                _emit_json(result)
+            else:
+                if result.get("skipped"):
+                    print(
+                        f"Swarm auto-curate skipped "
+                        f"(reason={result.get('reason', 'unknown')})."
+                    )
+                else:
+                    print(
+                        f"Swarm auto-curate complete: "
+                        f"batches={result.get('scribe_batches', 0)}, "
+                        f"turns_digested={result.get('turns_digested', 0)}, "
+                        f"watermark={result.get('watermark_after', 0)}, "
+                        f"midnight_ran={bool(result.get('midnight_ran', False))}"
+                    )
+            return 0
+
         raise ValueError(f"Unsupported swarm action: {action!r}")
 
 
@@ -823,7 +848,7 @@ def build_parser(
     p_swarm = subparsers.add_parser(
         "swarm",
         parents=[shared],
-        help="Inspect or trigger headless memory swarm workers (status | scribe | scout | midnight).",
+        help="Inspect or trigger headless memory swarm workers (status | scribe | scout | midnight | auto-curate).",
     )
     p_swarm.set_defaults(_handler=_cmd_swarm, swarm_action="status")
     swarm_sub = p_swarm.add_subparsers(dest="swarm_action", metavar="<action>")
@@ -871,6 +896,32 @@ def build_parser(
     )
     p_swarm_midnight.add_argument("--now-iso", default=None, help="Optional ISO timestamp override.")
     p_swarm_midnight.set_defaults(_handler=_cmd_swarm, swarm_action="midnight")
+
+    p_swarm_auto = swarm_sub.add_parser(
+        "auto-curate",
+        parents=[shared],
+        help="Run lock-guarded, throttled auto-curation for undigested turns and midnight triage.",
+    )
+    p_swarm_auto.add_argument(
+        "--min-undigested",
+        type=int,
+        default=12,
+        help="Minimum undigested raw turns required before triggering Scribe (default: 12).",
+    )
+    p_swarm_auto.add_argument(
+        "--max-batches",
+        type=int,
+        default=2,
+        help="Maximum Scribe batches to digest per invocation (default: 2).",
+    )
+    p_swarm_auto.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Bypass undigested threshold and cooldown checks.",
+    )
+    p_swarm_auto.add_argument("--now-iso", default=None, help="Optional ISO timestamp override.")
+    p_swarm_auto.set_defaults(_handler=_cmd_swarm, swarm_action="auto-curate")
 
     p_audit = subparsers.add_parser(
         "audit",

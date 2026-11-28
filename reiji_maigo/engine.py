@@ -179,6 +179,8 @@ class ReijiMemoryEngine:
         else:
             self.vault = SecretVault(self.home / DEFAULT_VAULT_FILENAME)
 
+        self._credited_card_ids: set[str] = set()
+
         if signing_key is not None:
             if not isinstance(signing_key, (bytes, bytearray)) or not signing_key:
                 raise ValueError("signing_key must be non-empty bytes or None")
@@ -710,6 +712,122 @@ class ReijiMemoryEngine:
             include_undigested=include_undigested,
         )
 
+    def _emit_recall_saving(
+        self,
+        cards: Iterable[Any],
+        *,
+        source: str,
+    ) -> None:
+        """Credit newly recalled active cards to the ROI ledger via HookBus."""
+        if isinstance(cards, Mapping):
+            if isinstance(cards.get("cards"), (list, tuple)):
+                items: Iterable[Any] = cards["cards"]
+            elif isinstance(cards.get("results"), (list, tuple)):
+                items = cards["results"]
+            else:
+                items = (cards,)
+        elif isinstance(cards, (str, bytes)) or not isinstance(cards, Iterable):
+            return
+        else:
+            items = cards
+
+        saved_tokens = 0
+        newly_credited: list[str] = []
+        seen_in_batch: set[str] = set()
+
+        for item in items:
+            candidate = (
+                item["card"]
+                if isinstance(item, Mapping) and item.get("card") is not None
+                else item
+            )
+            if isinstance(candidate, MemoryCard):
+                card_id = candidate.card_id
+                lifecycle = candidate.lifecycle_status
+                state_val: Any = candidate.state
+            elif isinstance(candidate, Mapping):
+                card_id = candidate.get("card_id")
+                lifecycle = candidate.get("lifecycle_status", "active")
+                state_val = candidate.get("state")
+            else:
+                card_id = getattr(candidate, "card_id", None)
+                lifecycle = getattr(candidate, "lifecycle_status", "active")
+                state_val = getattr(candidate, "state", None)
+
+            if not isinstance(card_id, str) or not card_id.strip():
+                continue
+            if lifecycle != "active":
+                continue
+            if card_id in self._credited_card_ids or card_id in seen_in_batch:
+                continue
+
+            seen_in_batch.add(card_id)
+            newly_credited.append(card_id)
+
+            raw_chars = 0
+            try:
+                evidence_turns = self.cards.read_evidence_level2(card_id, pad=0)
+            except Exception:
+                evidence_turns = []
+
+            for entry in evidence_turns:
+                sub_turns = (
+                    entry["turns"]
+                    if isinstance(entry, Mapping) and isinstance(entry.get("turns"), list)
+                    else (entry,)
+                )
+                for turn in sub_turns:
+                    if isinstance(turn, Mapping):
+                        txt = None
+                        for key in ("content", "text", "message", "body"):
+                            val = turn.get(key)
+                            if isinstance(val, str) and val:
+                                txt = val
+                                break
+                        if txt:
+                            raw_chars += len(txt)
+                    elif isinstance(turn, str):
+                        raw_chars += len(turn)
+
+            if raw_chars > 0:
+                if state_val is None:
+                    try:
+                        loaded = self.cards.get_card(card_id)
+                    except Exception:
+                        loaded = None
+                    if loaded is not None:
+                        state_val = loaded.state
+                if isinstance(state_val, (dict, list)):
+                    state_text = json.dumps(state_val, ensure_ascii=False)
+                else:
+                    state_text = str(state_val or "")
+                raw_tokens = raw_chars // 4
+                state_tokens = len(state_text) // 4
+                net_saved = raw_tokens - state_tokens
+                if net_saved > 0:
+                    saved_tokens += net_saved
+            else:
+                saved_tokens += 180
+
+        if not newly_credited:
+            return
+        self._credited_card_ids.update(newly_credited)
+
+        if saved_tokens <= 0:
+            return
+
+        hooks = getattr(self.kernel, "hooks", None)
+        emit = getattr(hooks, "emit", None)
+        if callable(emit):
+            emit(
+                "roi.window_saved",
+                {
+                    "db": self.db,
+                    "episode_id": f"recall:{source}",
+                    "saved_tokens": int(saved_tokens),
+                },
+            )
+
     def recall_cards(
         self,
         domain: str | None,
@@ -718,12 +836,15 @@ class ReijiMemoryEngine:
         min_tag_hits: int = 1,
         top_k: int = 3,
     ) -> list[MemoryCard]:
-        return self.cards.recall_level1(
+        results = self.cards.recall_level1(
             domain,
             query_tags,
             min_tag_hits=min_tag_hits,
             top_k=top_k,
         )
+        if results:
+            self._emit_recall_saving(results, source="recall_cards")
+        return results
 
     def hybrid_recall(
         self,
@@ -755,7 +876,7 @@ class ReijiMemoryEngine:
         if reranker is not None:
             fn = getattr(reranker, "hybrid_recall", None)
             if callable(fn):
-                return fn(
+                results = fn(
                     self,
                     query,
                     domain=domain,
@@ -763,8 +884,11 @@ class ReijiMemoryEngine:
                     top_k=top_k,
                     now_iso=now_iso,
                 )
+                if results:
+                    self._emit_recall_saving(results, source="hybrid_recall")
+                return results
             if callable(reranker):
-                return reranker(
+                results = reranker(
                     self,
                     query,
                     domain=domain,
@@ -772,18 +896,24 @@ class ReijiMemoryEngine:
                     top_k=top_k,
                     now_iso=now_iso,
                 )
+                if results:
+                    self._emit_recall_saving(results, source="hybrid_recall")
+                return results
 
         fallback_tags = [str(tag).strip() for tag in tag_tuple if str(tag).strip()]
         if not fallback_tags and query and str(query).strip():
             fallback_tags = [tok for tok in str(query).strip().split() if tok]
         if not fallback_tags:
             return []
-        return self.recall_cards(
+        results = self.recall_cards(
             domain,
             fallback_tags,
             min_tag_hits=1,
             top_k=top_k,
         )
+        if results:
+            self._emit_recall_saving(results, source="hybrid_recall")
+        return results
 
     def read_evidence(self, card_id: str, *, pad: int = 1) -> list[dict[str, Any]]:
         return self.cards.read_evidence_level2(card_id, pad=pad)

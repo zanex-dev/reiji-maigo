@@ -445,6 +445,220 @@ class TestShinobuBridge(unittest.TestCase):
             if added_path and shinobu_str in sys.path:
                 sys.path.remove(shinobu_str)
 
+    def test_shinobu_plugin_respects_reiji_home_env_and_load_plugins_default(self) -> None:
+        from unittest import mock
+
+        from reiji_maigo.bridges.shinobu import create_plugin
+
+        prev_home = os.environ.get("REIJI_MAIGO_HOME")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                kernel_home = base / "kernel_home"
+                env_home = base / "env_reiji_home"
+                explicit_home = base / "explicit_reiji_home"
+                dummy_kernel = type("_DummyKernel", (), {"home": kernel_home})()
+
+                # 1. REIJI_MAIGO_HOME set + plugin home=None -> passes home=None so engine uses env
+                os.environ["REIJI_MAIGO_HOME"] = str(env_home)
+                plugin_env = create_plugin()
+                try:
+                    with mock.patch(
+                        "reiji_maigo.bridges.shinobu.ReijiMemoryEngine",
+                        wraps=ReijiMemoryEngine,
+                    ) as spy_engine:
+                        plugin_env.get_engine(dummy_kernel)
+                        spy_engine.assert_called_once()
+                        _, kwargs = spy_engine.call_args
+                        self.assertIsNone(kwargs["home"])
+                        self.assertTrue(kwargs["load_plugins"])
+                    self.assertTrue(any(env_home.iterdir()))
+                    self.assertFalse((kernel_home / "reiji_maigo").exists())
+                finally:
+                    plugin_env.close()
+
+                # 2. Explicit home overrides REIJI_MAIGO_HOME; load_plugins=False forwards cleanly
+                plugin_explicit = create_plugin(home=explicit_home, load_plugins=False)
+                try:
+                    with mock.patch(
+                        "reiji_maigo.bridges.shinobu.ReijiMemoryEngine",
+                        wraps=ReijiMemoryEngine,
+                    ) as spy_engine:
+                        plugin_explicit.get_engine(dummy_kernel)
+                        spy_engine.assert_called_once()
+                        _, kwargs = spy_engine.call_args
+                        self.assertEqual(kwargs["home"], explicit_home)
+                        self.assertFalse(kwargs["load_plugins"])
+                finally:
+                    plugin_explicit.close()
+
+                # 3. REIJI_MAIGO_HOME unset -> falls back to kernel.home / "reiji_maigo"
+                os.environ.pop("REIJI_MAIGO_HOME", None)
+                plugin_fallback = create_plugin()
+                try:
+                    with mock.patch(
+                        "reiji_maigo.bridges.shinobu.ReijiMemoryEngine",
+                        wraps=ReijiMemoryEngine,
+                    ) as spy_engine:
+                        plugin_fallback.get_engine(dummy_kernel)
+                        spy_engine.assert_called_once()
+                        _, kwargs = spy_engine.call_args
+                        self.assertEqual(kwargs["home"], kernel_home / "reiji_maigo")
+                        self.assertTrue(kwargs["load_plugins"])
+                finally:
+                    plugin_fallback.close()
+
+                # 4. prefer_global_home=True without explicit home/env -> uses ~/.reiji_maigo
+                plugin_global = create_plugin(prefer_global_home=True, load_plugins=False)
+                try:
+                    with mock.patch(
+                        "reiji_maigo.bridges.shinobu.ReijiMemoryEngine",
+                        return_value=mock.MagicMock(),
+                    ) as spy_engine:
+                        plugin_global.get_engine(dummy_kernel)
+                        spy_engine.assert_called_once()
+                        _, kwargs = spy_engine.call_args
+                        self.assertEqual(kwargs["home"], Path.home() / ".reiji_maigo")
+                        self.assertFalse(kwargs["load_plugins"])
+                finally:
+                    plugin_global.close()
+        finally:
+            if prev_home is None:
+                os.environ.pop("REIJI_MAIGO_HOME", None)
+            else:
+                os.environ["REIJI_MAIGO_HOME"] = prev_home
+
+    def test_shinobu_plugin_dataclass_event_unpacking_and_trailing_memory_l0_invariance(self) -> None:
+        from dataclasses import dataclass, field
+        from typing import Any
+
+        from reiji_maigo.bridges.shinobu import create_plugin
+        from reiji_maigo.core.contracts import LOCKED_DOMAINS, SourceSpan
+
+        @dataclass
+        class _HostEvent:
+            kind: str
+            payload: dict[str, Any] = field(default_factory=dict)
+            ts: str = "2026-11-28T00:00:00Z"
+            episode_id: str | None = None
+
+        @dataclass
+        class _ConsolidationResult:
+            episode_id: str
+            ts: str = "2026-11-28T00:00:00Z"
+            now_iso: str | None = None
+
+        class _MiniBus:
+            def __init__(self) -> None:
+                self.handlers: dict[str, list[Any]] = {}
+
+            def on(self, event_name: str, fn: Any) -> tuple[str, Any]:
+                self.handlers.setdefault(event_name, []).append(fn)
+                return (event_name, fn)
+
+            def emit(self, event_name: str, payload: Any = None, **kwargs: Any) -> list[Any]:
+                return [fn(payload, **kwargs) for fn in self.handlers.get(event_name, [])]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = create_plugin(home=Path(tmp), load_plugins=False)
+            try:
+                engine = plugin.get_engine()
+                base_messages = [
+                    {"role": "system", "content": "L0_SYSTEM_PREFIX", "meta": {"cache": "pinned"}},
+                    {"role": "user", "content": "redis cache tuning"},
+                ]
+
+                # Empty engine -> returns deep copy without trailing block, L0 untouched
+                empty_injected = plugin.inject_trailing_memory(base_messages, query="redis")
+                self.assertEqual(len(empty_injected), 2)
+                self.assertEqual(empty_injected[0], base_messages[0])
+                self.assertIsNot(empty_injected[0], base_messages[0])
+                empty_injected[0]["meta"]["cache"] = "mutated"
+                self.assertEqual(base_messages[0]["meta"]["cache"], "pinned")
+
+                # Populate ActivePool + MemoryCard
+                t1 = engine.append_turn("ep_mem", "user", "Switch session cache to redis cluster")
+                span = SourceSpan(episode_id="ep_mem", turn_start=t1, turn_end=t1)
+                ev = engine.pool.create_event("Redis Migration", "Benchmarking redis pool", span)
+                archived_ev = engine.pool.create_event("Cache Policy", "Use redis cluster", span)
+                card = engine.archive_pool_event(
+                    archived_ev.event_id,
+                    domain=LOCKED_DOMAINS[0],
+                    tags=["redis", "cache"],
+                    state={"backend": "redis"},
+                )
+
+                injected = plugin.inject_trailing_memory(
+                    base_messages,
+                    query="redis cache",
+                    top_k=2,
+                    include_pool=True,
+                )
+                self.assertEqual(len(base_messages), 2)
+                self.assertEqual(len(injected), 3)
+                self.assertEqual(injected[0], base_messages[0])
+                self.assertIsNot(injected[0], base_messages[0])
+                tail = injected[-1]
+                self.assertEqual(tail["role"], "user")
+                self.assertEqual(tail["name"], "reiji_memory")
+                self.assertEqual(
+                    tail["metadata"],
+                    {"source": "reiji_maigo", "kind": "trailing_memory"},
+                )
+                self.assertIn("[ActivePool]", tail["content"])
+                self.assertIn(ev.title, tail["content"])
+                self.assertIn("[RecalledMemory]", tail["content"])
+                self.assertIn(card.card_id, tail["content"])
+
+                # Hook registration & dataclass Event / ConsolidationResult unpacking
+                bus = _MiniBus()
+                plugin.register_hooks(bus)
+                self.assertIn("before_turn", bus.handlers)
+                self.assertIn("episode_archived", bus.handlers)
+
+                before_res = bus.emit(
+                    "before_turn",
+                    _HostEvent(
+                        kind="before_turn",
+                        payload={"messages": base_messages, "query": "redis cache"},
+                        ts="2026-11-28T01:00:00Z",
+                        episode_id="ep_host",
+                    ),
+                )
+                self.assertEqual(len(before_res), 1)
+                self.assertEqual(len(before_res[0]), 3)
+                self.assertEqual(before_res[0][0], base_messages[0])
+                self.assertEqual(before_res[0][-1]["name"], "reiji_memory")
+
+                done_res = bus.emit(
+                    "done",
+                    _HostEvent(
+                        kind="done",
+                        payload={
+                            "user_message": "ping from host event",
+                            "assistant_message": "pong from host event",
+                            "auto_digest": False,
+                        },
+                        ts="2026-11-28T01:05:00Z",
+                        episode_id="ep_dc_event",
+                    ),
+                )
+                self.assertEqual(len(done_res[0]["turn_ids"]), 2)
+                turns = [
+                    t
+                    for t in engine.db.get_undigested_turns(limit=20)
+                    if t.get("episode_id") == "ep_dc_event"
+                ]
+                self.assertEqual(len(turns), 2)
+
+                arch_res = bus.emit(
+                    "episode_archived",
+                    _ConsolidationResult(episode_id="ep_dc_event", ts="2026-11-28T02:00:00Z"),
+                )
+                self.assertEqual(arch_res, [None])
+            finally:
+                plugin.close()
+
 
 class TestCleanRoomGate(unittest.TestCase):
     """Static clean-room scan across the entire reiji_maigo package."""

@@ -1,0 +1,275 @@
+"""Unit tests for lock-guarded, throttled SwarmCoordinator.auto_curate and CLI entry."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from reiji_maigo import cli
+from reiji_maigo.engine import ReijiMemoryEngine
+from reiji_maigo.swarm.archivist import ArchivistReport
+from reiji_maigo.swarm.coordinator import (
+    SwarmCoordinator,
+    _CURATE_LOCK_FILENAME,
+    _CURATE_STATE_FILENAME,
+)
+from reiji_maigo.swarm.scribe import DEFAULT_WATERMARK_KEY, ScribeDigestReport
+
+
+def _dummy_runner(_system: str, _user: str) -> str:
+    return json.dumps({"events": [], "skipped_banter": 0})
+
+
+def _env_without_reiji() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith("REIJI_")}
+
+
+def _seed_turns(engine: ReijiMemoryEngine, count: int, *, episode_id: str = "ep-auto") -> list[int]:
+    turn_ids: list[int] = []
+    for idx in range(count):
+        role = "user" if idx % 2 == 0 else "assistant"
+        tid = engine.append_turn(
+            episode_id,
+            role,
+            f"turn content #{idx + 1}",
+            origin_trust="user_verified" if role == "user" else "assistant",
+            sanitize=False,
+        )
+        turn_ids.append(tid)
+    return turn_ids
+
+
+class TestAutoCurate(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_unconfigured_runner_skips_cleanly(self) -> None:
+        with patch.dict(os.environ, _env_without_reiji(), clear=True):
+            with ReijiMemoryEngine(home=self.home, load_plugins=False) as engine:
+                _seed_turns(engine, 15)
+                with SwarmCoordinator(engine) as coord:
+                    self.assertFalse(coord.is_configured)
+                    res = coord.auto_curate()
+                    self.assertEqual(
+                        res,
+                        {"ok": True, "skipped": True, "reason": "runner_unconfigured"},
+                    )
+                    self.assertFalse((self.home / _CURATE_LOCK_FILENAME).exists())
+
+    def test_below_threshold_skips_without_calling_scribe(self) -> None:
+        with ReijiMemoryEngine(home=self.home, load_plugins=False) as engine:
+            _seed_turns(engine, 5)
+            with SwarmCoordinator(engine, runner=_dummy_runner) as coord:
+                with patch.object(coord, "run_scribe_now") as mock_scribe:
+                    res = coord.auto_curate(min_undigested=12, now_iso="2026-11-28T10:00:00Z")
+                    self.assertTrue(res["ok"])
+                    self.assertTrue(res["skipped"])
+                    self.assertEqual(res["reason"], "below_threshold")
+                    self.assertEqual(res["undigested_before"], 5)
+                    mock_scribe.assert_not_called()
+
+    def test_multi_batch_advances_watermark_and_cooldown_throttles(self) -> None:
+        with ReijiMemoryEngine(home=self.home, load_plugins=False) as engine:
+            turn_ids = _seed_turns(engine, 20)
+            with SwarmCoordinator(engine, runner=_dummy_runner) as coord:
+                batch_calls = 0
+
+                def fake_scribe(*, now_iso: str | None = None) -> ScribeDigestReport:
+                    nonlocal batch_calls
+                    batch_calls += 1
+                    current_wm = int(engine.db.get_watermark(DEFAULT_WATERMARK_KEY))
+                    next_wm = min(current_wm + 6, turn_ids[-1])
+                    engine.db.set_watermark(DEFAULT_WATERMARK_KEY, next_wm)
+                    return ScribeDigestReport(
+                        turns_digested=next_wm - current_wm,
+                        watermark_after=next_wm,
+                        created_ids=(f"evt-{batch_calls}",),
+                        updated_ids=(),
+                        skipped_banter=0,
+                        elapsed_ms=15,
+                    )
+
+                with patch.object(coord, "run_scribe_now", side_effect=fake_scribe):
+                    res1 = coord.auto_curate(
+                        min_undigested=12,
+                        max_batches=2,
+                        scribe_cooldown_sec=300.0,
+                        now_iso="2026-11-28T10:00:00Z",
+                    )
+                    self.assertTrue(res1["ok"])
+                    self.assertFalse(res1["skipped"])
+                    self.assertEqual(res1["scribe_batches"], 2)
+                    self.assertEqual(res1["turns_digested"], 12)
+                    self.assertEqual(res1["watermark_before"], 0)
+                    self.assertEqual(res1["watermark_after"], 12)
+                    self.assertEqual(res1["undigested_after"], 8)
+                    self.assertFalse((self.home / _CURATE_LOCK_FILENAME).exists())
+                    self.assertTrue((self.home / _CURATE_STATE_FILENAME).is_file())
+
+                    # Add more turns to stay above threshold, but call within cooldown window.
+                    _seed_turns(engine, 6)
+                    res2 = coord.auto_curate(
+                        min_undigested=12,
+                        max_batches=2,
+                        scribe_cooldown_sec=300.0,
+                        now_iso="2026-11-28T10:02:00Z",
+                    )
+                    self.assertTrue(res2["ok"])
+                    self.assertTrue(res2["skipped"])
+                    self.assertEqual(res2["reason"], "cooldown")
+                    self.assertEqual(batch_calls, 2)
+
+                    # Force bypasses cooldown.
+                    res3 = coord.auto_curate(
+                        min_undigested=12,
+                        max_batches=1,
+                        scribe_cooldown_sec=300.0,
+                        force=True,
+                        now_iso="2026-11-28T10:02:30Z",
+                    )
+                    self.assertTrue(res3["ok"])
+                    self.assertFalse(res3["skipped"])
+                    self.assertEqual(res3["scribe_batches"], 1)
+                    self.assertEqual(batch_calls, 3)
+
+                    # After cooldown expires, normal trigger succeeds again.
+                    _seed_turns(engine, 12)
+                    res4 = coord.auto_curate(
+                        min_undigested=12,
+                        max_batches=1,
+                        scribe_cooldown_sec=300.0,
+                        now_iso="2026-11-28T10:10:00Z",
+                    )
+                    self.assertTrue(res4["ok"])
+                    self.assertFalse(res4["skipped"])
+                    self.assertEqual(batch_calls, 4)
+
+    def test_lock_prevents_reentry_and_recovers_stale_lock(self) -> None:
+        with ReijiMemoryEngine(home=self.home, load_plugins=False) as engine:
+            _seed_turns(engine, 14)
+            lock_path = self.home / _CURATE_LOCK_FILENAME
+
+            # Active lock owned by current live process blocks concurrent run.
+            lock_path.write_text(
+                json.dumps({"pid": os.getpid(), "created_epoch": round(time.time(), 3)}),
+                encoding="utf-8",
+            )
+            with SwarmCoordinator(engine, runner=_dummy_runner) as coord:
+                with patch.object(coord, "run_scribe_now") as mock_scribe:
+                    blocked = coord.auto_curate(min_undigested=12, now_iso="2026-11-28T10:00:00Z")
+                    self.assertEqual(blocked, {"ok": True, "skipped": True, "reason": "locked"})
+                    mock_scribe.assert_not_called()
+
+                # Stale timestamp lock is automatically reclaimed.
+                lock_path.write_text(
+                    json.dumps({"pid": os.getpid(), "created_epoch": round(time.time() - 3600.0, 3)}),
+                    encoding="utf-8",
+                )
+
+                def fake_scribe(*, now_iso: str | None = None) -> ScribeDigestReport:
+                    engine.db.set_watermark(DEFAULT_WATERMARK_KEY, 14)
+                    return ScribeDigestReport(
+                        turns_digested=14,
+                        watermark_after=14,
+                        created_ids=("evt-reclaimed",),
+                        updated_ids=(),
+                        skipped_banter=0,
+                        elapsed_ms=10,
+                    )
+
+                with patch.object(coord, "run_scribe_now", side_effect=fake_scribe):
+                    res = coord.auto_curate(min_undigested=12, now_iso="2026-11-28T10:00:00Z")
+                    self.assertTrue(res["ok"])
+                    self.assertFalse(res["skipped"])
+                    self.assertEqual(res["turns_digested"], 14)
+                    self.assertFalse(lock_path.exists())
+
+    def test_midnight_triage_runs_when_cooldown_elapsed_and_work_exists(self) -> None:
+        with ReijiMemoryEngine(home=self.home, load_plugins=False) as engine:
+            with SwarmCoordinator(engine, runner=_dummy_runner) as coord:
+                fake_triage = {
+                    "to_archive_done": ["dummy-event"],
+                    "to_compact": [],
+                    "to_hibernate": [],
+                    "to_drop_micro": [],
+                }
+                fake_arch = ArchivistReport(
+                    dropped_micro=(),
+                    compacted_events=(),
+                    archived_cards=("card-1",),
+                    hibernated_cards=(),
+                    superseded_cards=(),
+                    revoked_cards=(),
+                    backfilled_cards=(),
+                    elapsed_ms=22,
+                )
+                with (
+                    patch.object(engine.pool, "plan_midnight_triage", return_value=fake_triage),
+                    patch.object(coord, "run_midnight_archivist", return_value=fake_arch) as mock_midnight,
+                ):
+                    res1 = coord.auto_curate(
+                        min_undigested=12,
+                        midnight_cooldown_sec=43200.0,
+                        now_iso="2026-11-28T10:00:00Z",
+                    )
+                    self.assertTrue(res1["ok"])
+                    self.assertFalse(res1["skipped"])
+                    self.assertTrue(res1["midnight_ran"])
+                    self.assertEqual(res1["midnight_summary"]["archived_cards"], 1)
+                    mock_midnight.assert_called_once()
+
+                    # Within midnight cooldown, Archivist is skipped.
+                    res2 = coord.auto_curate(
+                        min_undigested=12,
+                        midnight_cooldown_sec=43200.0,
+                        now_iso="2026-11-28T12:00:00Z",
+                    )
+                    self.assertTrue(res2["ok"])
+                    self.assertTrue(res2["skipped"])
+                    self.assertFalse(res2["midnight_ran"])
+                    mock_midnight.assert_called_once()
+
+    def test_cli_swarm_auto_curate_json(self) -> None:
+        with (
+            patch.dict(os.environ, _env_without_reiji(), clear=True),
+            patch("reiji_maigo.swarm.coordinator._resolve_runner", return_value=(None, "unconfigured")),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(
+                    [
+                        "swarm",
+                        "auto-curate",
+                        "--home",
+                        str(self.home),
+                        "--min-undigested",
+                        "12",
+                        "--max-batches",
+                        "2",
+                        "--force",
+                        "--now-iso",
+                        "2026-11-28T10:00:00Z",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(
+                payload,
+                {"ok": True, "skipped": True, "reason": "runner_unconfigured"},
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

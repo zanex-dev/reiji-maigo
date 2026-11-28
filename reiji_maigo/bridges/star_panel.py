@@ -490,10 +490,15 @@ class StarPanelBridgePlugin:
         p_reject.add_argument("--json", action="store_true", dest="as_json")
         p_reject.set_defaults(_reiji_plugin=self, reiji_action="l1-reject")
 
-    def handle_cli(self, args: Any) -> int | None:
+    def handle_cli(self, cmd_or_args: Any, maybe_args: Any = None) -> int | None:
         """Handle parsed CLI args belonging to this plugin; return None if unclaimed."""
+        if maybe_args is None:
+            args = cmd_or_args
+            cmd = getattr(args, "command", None)
+        else:
+            cmd = cmd_or_args
+            args = maybe_args
         owner = getattr(args, "_reiji_plugin", None)
-        cmd = getattr(args, "command", None)
         action = getattr(args, "reiji_action", None)
         if owner is not self and cmd not in ("reiji", "panel") and action is None:
             return None

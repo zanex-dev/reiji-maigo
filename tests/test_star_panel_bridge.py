@@ -395,6 +395,17 @@ class TestStarPanelBridgePlugin(unittest.TestCase):
                 status_payload = json.loads(buf.getvalue())
                 self.assertEqual(status_payload["l1_reviews"]["pending_count"], 1)
 
+                # status --json via two-argument (cmd, args) host dispatch
+                buf_two = io.StringIO()
+                with redirect_stdout(buf_two):
+                    rc_two = plugin.handle_cli(
+                        "reiji", parser.parse_args(["reiji", "status", "--json"])
+                    )
+                self.assertEqual(rc_two, 0)
+                status_payload_two = json.loads(buf_two.getvalue())
+                self.assertEqual(status_payload_two["l1_reviews"]["pending_count"], 1)
+                self.assertIsNone(plugin.handle_cli("other", object()))
+
                 # l1-approve --json
                 buf2 = io.StringIO()
                 with redirect_stdout(buf2):

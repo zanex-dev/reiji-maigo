@@ -406,9 +406,10 @@ class TestShinobuSwarmBridge(unittest.TestCase):
             for k, v in os.environ.items()
             if k not in (ENV_FLASH_BASE_URL, ENV_FLASH_API_KEY)
         }
+        clean_env["REIJI_MAIGO_DISABLE_PLUGINS"] = "1"
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, clean_env, clear=True):
-                plugin = ReijiShinobuPlugin(home=Path(tmp))
+                plugin = ReijiShinobuPlugin(home=Path(tmp), load_plugins=False)
                 try:
                     tools = {t.name: t for t in plugin.build_tools()}
                     pulse_payload = json.loads(tools["reiji_swarm_pulse"].handler())

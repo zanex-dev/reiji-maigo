@@ -116,6 +116,28 @@ class TestArchivistAgent(unittest.TestCase):
         # 100% lossless span preservation
         self.assertEqual(compacted.spans, tuple(spans))
 
+    def test_l0_prefix_contains_foresight_until_rule_and_passes_lock(self) -> None:
+        from reiji_maigo.swarm import compute_prefix_sha256
+
+        self.assertIn("5. Temporal foresight extraction:", ARCHIVIST_L0_PREFIX)
+        self.assertIn("foresight_note", ARCHIVIST_L0_PREFIX)
+        self.assertIn("foresight_until", ARCHIVIST_L0_PREFIX)
+        self.assertIn("ISO-8601", ARCHIVIST_L0_PREFIX)
+
+        digest = compute_prefix_sha256(ARCHIVIST_L0_PREFIX)
+        self.assertEqual(len(digest), 64)
+        self.assertEqual(digest, compute_prefix_sha256(ARCHIVIST_L0_PREFIX))
+
+        runner = CallableFlashRunner(
+            lambda system, payload: '{"checkpoint_summary": "ok"}'
+        )
+        res = runner.run_shadow_json(
+            role="archivist",
+            locked_system_prefix=ARCHIVIST_L0_PREFIX,
+            user_payload='{"task": "compact"}',
+        )
+        self.assertEqual(res.prefix_sha256, digest)
+
     def test_archive_absorbs_event_notes_hibernates_dormant_and_drops_micro(self) -> None:
         # Pre-register controlled L2 tag with alias to verify vocabulary reuse
         self.engine.cards.register_or_resolve_tag("proj", "swarm", aliases=("bee-pack",))

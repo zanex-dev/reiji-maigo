@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+import warnings
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -342,10 +343,12 @@ class TestSafeBundle(unittest.TestCase):
                 import_safe_bundle(extra_bundle, dst_db, signing_key=key)
 
             buf = io.BytesIO()
-            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zout:
-                zout.writestr("manifest.json", m_raw, compress_type=zipfile.ZIP_STORED)
-                zout.writestr("manifest.json", m_raw, compress_type=zipfile.ZIP_STORED)
-                zout.writestr("memory.sqlite3", d_raw, compress_type=zipfile.ZIP_STORED)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zout:
+                    zout.writestr("manifest.json", m_raw, compress_type=zipfile.ZIP_STORED)
+                    zout.writestr("manifest.json", m_raw, compress_type=zipfile.ZIP_STORED)
+                    zout.writestr("memory.sqlite3", d_raw, compress_type=zipfile.ZIP_STORED)
             dup_bundle.write_bytes(buf.getvalue())
 
             with self.assertRaisesRegex(ValueError, "Duplicate archive member"):

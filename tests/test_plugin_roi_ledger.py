@@ -325,6 +325,81 @@ class TestRoiLedgerPlugin(unittest.TestCase):
         self.assertTrue(save_res.ok)
         self.assertEqual(save_res.results[0]["episode_id"], "ep-hook")
 
+    def test_engine_recall_cards_and_hybrid_recall_auto_emit_roi_window_saved(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        from reiji_maigo.core.contracts import SourceSpan
+        from reiji_maigo.engine import ReijiMemoryEngine
+
+        with patch.dict(
+            os.environ,
+            {"REIJI_MAIGO_DISABLE_PLUGINS": "0", "REIJI_MAIGO_DISABLED_PLUGINS": ""},
+        ):
+            engine = ReijiMemoryEngine(db_path=":memory:", load_plugins=True)
+        ledger = RoiLedger(engine.db)
+
+        card_a = engine.cards.create_card(
+            "proj",
+            "decision",
+            "ROI Recall Card A",
+            {"summary": "Distilled decision A."},
+            ["roi_recall_a"],
+            [SourceSpan(episode_id="ep-roi", turn_start=1, turn_end=2)],
+        )
+        recalled_a = engine.recall_cards("proj", ["roi_recall_a"])
+        self.assertEqual([c.card_id for c in recalled_a], [card_a.card_id])
+
+        summary_after_a = ledger.summary()
+        saved_usd_a = float(summary_after_a["gross_saved_usd"])
+        self.assertGreater(saved_usd_a, 0.0)
+        self.assertEqual(summary_after_a["tokens"]["saved_flagship_tokens"], 180)
+
+        # Second recall of the same card on the same engine instance must not double-credit.
+        recalled_a_again = engine.recall_cards("proj", ["roi_recall_a"])
+        self.assertEqual([c.card_id for c in recalled_a_again], [card_a.card_id])
+        self.assertEqual(float(ledger.summary()["gross_saved_usd"]), saved_usd_a)
+
+        # hybrid_recall on a new card must also emit roi.window_saved and deduplicate repeats.
+        card_b = engine.cards.create_card(
+            "proj",
+            "decision",
+            "ROI Hybrid Card B",
+            {"summary": "Distilled decision B."},
+            ["roi_hybrid_b"],
+            [SourceSpan(episode_id="ep-roi", turn_start=3, turn_end=4)],
+        )
+        recalled_b = engine.hybrid_recall(
+            "roi_hybrid_b",
+            domain="proj",
+            query_tags=["roi_hybrid_b"],
+        )
+        self.assertTrue(len(recalled_b) >= 1)
+        summary_after_b = ledger.summary()
+        saved_usd_b = float(summary_after_b["gross_saved_usd"])
+        self.assertGreater(saved_usd_b, saved_usd_a)
+        self.assertEqual(summary_after_b["tokens"]["saved_flagship_tokens"], 360)
+
+        engine.hybrid_recall("roi_hybrid_b", domain="proj", query_tags=["roi_hybrid_b"])
+        self.assertEqual(float(ledger.summary()["gross_saved_usd"]), saved_usd_b)
+
+        # Card backed by real raw_turns credits (raw_chars // 4 - state_tokens) > floor 180.
+        turn_id = engine.db.append_turn("ep-raw", "user", "x" * 2_000)
+        card_c = engine.cards.create_card(
+            "proj",
+            "decision",
+            "ROI Raw Evidence Card C",
+            {"summary": "ok"},
+            ["roi_raw_c"],
+            [SourceSpan(episode_id="ep-raw", turn_start=turn_id, turn_end=turn_id)],
+        )
+        recalled_c = engine.recall_cards("proj", ["roi_raw_c"])
+        self.assertEqual([c.card_id for c in recalled_c], [card_c.card_id])
+        summary_after_c = ledger.summary()
+        saved_usd_c = float(summary_after_c["gross_saved_usd"])
+        self.assertGreater(saved_usd_c - saved_usd_b, saved_usd_a)
+        self.assertEqual(summary_after_c["tokens"]["saved_flagship_tokens"], 360 + 496)
+
     def test_clean_room_boundaries(self) -> None:
         plugins_dir = Path(__file__).resolve().parent.parent / "reiji_maigo" / "plugins"
         source_text = (plugins_dir / "roi_ledger.py").read_text(encoding="utf-8")
