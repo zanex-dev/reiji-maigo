@@ -327,6 +327,7 @@ class TestShinobuBridge(unittest.TestCase):
                 "reiji_read_evidence",
                 "reiji_scout_deep",
                 "reiji_swarm_pulse",
+                "reiji_hybrid_recall",
                 "reiji_security_audit",
             ],
         )
@@ -451,13 +452,22 @@ class TestShinobuBridge(unittest.TestCase):
         from reiji_maigo.bridges.shinobu import create_plugin
 
         prev_home = os.environ.get("REIJI_MAIGO_HOME")
+        prev_isolated = os.environ.get("SHINOBU_ISOLATED_PLUGIN_HOMES")
         try:
+            os.environ.pop("SHINOBU_ISOLATED_PLUGIN_HOMES", None)
             with tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp)
                 kernel_home = base / "kernel_home"
                 env_home = base / "env_reiji_home"
                 explicit_home = base / "explicit_reiji_home"
                 dummy_kernel = type("_DummyKernel", (), {"home": kernel_home})()
+                prod_kernel = type("_DummyKernel", (), {"home": Path.home() / ".shinobu"})()
+
+                # 0. Plugin declares superseded builtin memory tools
+                self.assertEqual(
+                    create_plugin().superseded_builtin_tools,
+                    ("recall_memory", "note_memory"),
+                )
 
                 # 1. REIJI_MAIGO_HOME set + plugin home=None -> passes home=None so engine uses env
                 os.environ["REIJI_MAIGO_HOME"] = str(env_home)
@@ -505,6 +515,11 @@ class TestShinobuBridge(unittest.TestCase):
                         _, kwargs = spy_engine.call_args
                         self.assertEqual(kwargs["home"], kernel_home / "reiji_maigo")
                         self.assertTrue(kwargs["load_plugins"])
+                    tools = {t.name: t for t in plugin_fallback.build_tools(dummy_kernel)}
+                    self.assertIn("reiji_hybrid_recall", tools)
+                    hybrid_out = json.loads(tools["reiji_hybrid_recall"].handler(query="cache", top_k=3))
+                    self.assertTrue(hybrid_out["ok"])
+                    self.assertIsInstance(hybrid_out["hits"], list)
                 finally:
                     plugin_fallback.close()
 
@@ -522,11 +537,46 @@ class TestShinobuBridge(unittest.TestCase):
                         self.assertFalse(kwargs["load_plugins"])
                 finally:
                     plugin_global.close()
+
+                # 5. Production ~/.shinobu kernel auto-connects to global default home=None
+                plugin_prod = create_plugin(load_plugins=False)
+                try:
+                    with mock.patch(
+                        "reiji_maigo.bridges.shinobu.ReijiMemoryEngine",
+                        return_value=mock.MagicMock(),
+                    ) as spy_engine:
+                        plugin_prod.get_engine(prod_kernel)
+                        spy_engine.assert_called_once()
+                        _, kwargs = spy_engine.call_args
+                        self.assertIsNone(kwargs["home"])
+                        self.assertFalse(kwargs["load_plugins"])
+                finally:
+                    plugin_prod.close()
+
+                # 6. SHINOBU_ISOLATED_PLUGIN_HOMES=1 forces isolation even for ~/.shinobu
+                os.environ["SHINOBU_ISOLATED_PLUGIN_HOMES"] = "1"
+                plugin_prod_isolated = create_plugin(load_plugins=False)
+                try:
+                    with mock.patch(
+                        "reiji_maigo.bridges.shinobu.ReijiMemoryEngine",
+                        return_value=mock.MagicMock(),
+                    ) as spy_engine:
+                        plugin_prod_isolated.get_engine(prod_kernel)
+                        spy_engine.assert_called_once()
+                        _, kwargs = spy_engine.call_args
+                        self.assertEqual(kwargs["home"], Path.home() / ".shinobu" / "reiji_maigo")
+                        self.assertFalse(kwargs["load_plugins"])
+                finally:
+                    plugin_prod_isolated.close()
         finally:
             if prev_home is None:
                 os.environ.pop("REIJI_MAIGO_HOME", None)
             else:
                 os.environ["REIJI_MAIGO_HOME"] = prev_home
+            if prev_isolated is None:
+                os.environ.pop("SHINOBU_ISOLATED_PLUGIN_HOMES", None)
+            else:
+                os.environ["SHINOBU_ISOLATED_PLUGIN_HOMES"] = prev_isolated
 
     def test_shinobu_plugin_dataclass_event_unpacking_and_trailing_memory_l0_invariance(self) -> None:
         from dataclasses import dataclass, field

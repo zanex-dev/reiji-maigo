@@ -78,6 +78,7 @@ class ReijiShinobuPlugin:
     """Duck-typed ShinobuPlugin exposing Reiji-Maigo tools, CLI, and hooks."""
 
     name: str = "reiji_maigo"
+    superseded_builtin_tools: tuple[str, ...] = ("recall_memory", "note_memory")
 
     def __init__(
         self,
@@ -117,7 +118,23 @@ class ReijiShinobuPlugin:
                 elif kernel is not None:
                     kernel_home = getattr(kernel, "home", None)
                     if kernel_home is not None:
-                        resolved_home = Path(kernel_home) / "reiji_maigo"
+                        isolated = (
+                            os.environ.get("SHINOBU_ISOLATED_PLUGIN_HOMES", "")
+                            .strip()
+                            .lower()
+                            in {"1", "true", "yes", "on"}
+                        )
+                        try:
+                            is_prod_shinobu = (
+                                Path(kernel_home).expanduser().resolve()
+                                == (Path.home() / ".shinobu").resolve()
+                            )
+                        except OSError:
+                            is_prod_shinobu = False
+                        if is_prod_shinobu and not isolated:
+                            resolved_home = None
+                        else:
+                            resolved_home = Path(kernel_home) / "reiji_maigo"
             self._engine = ReijiMemoryEngine(
                 home=resolved_home,
                 db_path=self._db_path,
@@ -147,6 +164,12 @@ class ReijiShinobuPlugin:
         if self._engine is not None and self._owns_engine:
             self._engine.close()
             self._engine = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Tool builders
@@ -310,7 +333,7 @@ class ReijiShinobuPlugin:
             domain: str | None = None,
             hint_tags: list[str] | None = None,
         ) -> str:
-            coordinator = self.get_coordinator(kernel)
+            coordinator = self.get_coordinator()
             try:
                 briefing = coordinator.dispatch_scout(
                     query,
@@ -347,7 +370,7 @@ class ReijiShinobuPlugin:
             )
 
         def handle_swarm_pulse(*, format: str = "both") -> str:
-            coordinator = self.get_coordinator(kernel)
+            coordinator = self.get_coordinator()
             fmt = str(format).strip().lower()
             payload: dict[str, Any] = {"ok": True}
             if fmt in ("summary", "both"):
@@ -357,6 +380,28 @@ class ReijiShinobuPlugin:
             if fmt not in ("summary", "banner", "both"):
                 raise ValueError(f"Unsupported format {format!r}; expected summary/banner/both")
             return json.dumps(payload, ensure_ascii=False)
+
+        def handle_hybrid_recall(
+            *,
+            query: str,
+            domain: str | None = None,
+            query_tags: list[str] | None = None,
+            top_k: int = 5,
+        ) -> str:
+            hits = engine.hybrid_recall(
+                str(query),
+                domain=domain,
+                query_tags=query_tags or (),
+                top_k=max(1, int(top_k)),
+            )
+            items = [
+                h.to_dict() if hasattr(h, "to_dict") and callable(h.to_dict) else h
+                for h in hits
+            ]
+            return json.dumps(
+                {"ok": True, "query": str(query), "hits": items},
+                ensure_ascii=False,
+            )
 
         def handle_security_audit(
             *,
@@ -490,6 +535,21 @@ class ReijiShinobuPlugin:
                     },
                 },
                 handler=handle_swarm_pulse,
+            ),
+            spec_cls(
+                name="reiji_hybrid_recall",
+                description="Natural-language hybrid memory search fusing tag projection, Level-1 PPR, and Level-3 FTS5 slices.",
+                parameters={
+                    "type": "object",
+                    "required": ["query"],
+                    "properties": {
+                        "query": {"type": "string"},
+                        "domain": {"type": "string", "enum": list(LOCKED_DOMAINS)},
+                        "query_tags": {"type": "array", "items": {"type": "string"}},
+                        "top_k": {"type": "integer", "default": 5},
+                    },
+                },
+                handler=handle_hybrid_recall,
             ),
             spec_cls(
                 name="reiji_security_audit",

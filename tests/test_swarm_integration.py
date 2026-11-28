@@ -355,8 +355,9 @@ class TestShinobuSwarmBridge(unittest.TestCase):
                 tool_map = {t.name: t for t in tools}
                 self.assertIn("reiji_scout_deep", tool_map)
                 self.assertIn("reiji_swarm_pulse", tool_map)
+                self.assertIn("reiji_hybrid_recall", tool_map)
                 self.assertIn("reiji_security_audit", tool_map)
-                self.assertEqual(len(tools), 7)
+                self.assertEqual(len(tools), 8)
 
                 plugin.register_hooks(bus)
                 self.assertIn("done", bus.handlers)
