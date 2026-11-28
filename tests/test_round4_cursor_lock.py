@@ -55,6 +55,7 @@ def _load_script_module(name: str, path: Path):
 
 
 class TestRound4CursorLock(unittest.TestCase):
+    @unittest.skipUnless(REIJI_STOP_SCRIPT.is_file(), "local agy_stop_sync.py hook script not installed")
     def test_reiji_stop_hook_concurrent_subprocesses_preserve_both_keys_no_duplicates(self) -> None:
         """Two concurrent subprocesses writing different keys to thermal_cursors.json keep both keys."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -135,6 +136,7 @@ class TestRound4CursorLock(unittest.TestCase):
                     ).fetchall()
             self.assertEqual([(r[0], r[1]) for r in rows], [("msg 1", 1), ("msg 2", 1), ("msg 3", 1)])
 
+    @unittest.skipUnless(RASEN_STOP_SCRIPT.is_file(), "local agy_stop_ingest.py hook script not installed")
     def test_rasen_stop_hook_concurrent_subprocesses_preserve_both_keys(self) -> None:
         """Two concurrent subprocesses running rasen agy_stop_ingest.py preserve both keys."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -209,6 +211,7 @@ class TestRound4CursorLock(unittest.TestCase):
             self.assertEqual(cursors[key_a]["offset"], ta.stat().st_size)
             self.assertEqual(cursors[key_b]["offset"], tb.stat().st_size)
 
+    @unittest.skipUnless(REIJI_STOP_SCRIPT.is_file(), "local agy_stop_sync.py hook script not installed")
     def test_thermal_sync_merges_only_own_key_and_shares_lock_with_stop_hook(self) -> None:
         """ThermalSync._save_cursors re-reads disk under lock and does not clobber another process's key."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -298,6 +301,7 @@ class TestRound4CursorLock(unittest.TestCase):
                     after = json.loads(cursor_file.read_text(encoding="utf-8"))
                     self.assertEqual(after, sentinel)
 
+    @unittest.skipUnless(RASEN_STOP_SCRIPT.is_file(), "local agy_stop_ingest.py hook script not installed")
     def test_rasen_stop_ingest_failure_stops_offset_at_failed_turn_and_logs_stderr(self) -> None:
         """If ingest_turn raises on turn 2, offset stops at turn 2 start, logs stderr, and retries cleanly."""
         mod = _load_script_module("agy_stop_ingest_r4_test", RASEN_STOP_SCRIPT)
@@ -380,26 +384,28 @@ class TestRound4CursorLock(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cursor_file = Path(tmp) / "thermal_cursors.json"
             worker_code = (
-                "import importlib.util, json, sys\n"
+                "import json, os, sys, tempfile\n"
                 "from pathlib import Path\n"
-                "spec = importlib.util.spec_from_file_location('m', sys.argv[1])\n"
-                "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
-                "cursor_path = Path(sys.argv[2])\n"
-                "key = sys.argv[3]\n"
+                "from reiji_maigo.plugins.thermal_sync import ThermalSyncManager\n"
+                "cursor_path = Path(sys.argv[1])\n"
+                "key = sys.argv[2]\n"
                 "for i in range(1, 21):\n"
-                "    with mod._cursor_lock(cursor_path, timeout_s=5.0) as ok:\n"
+                "    with ThermalSyncManager._cursor_lock(cursor_path, timeout_s=5.0) as ok:\n"
                 "        assert ok, 'lock timeout'\n"
-                "        data = mod._read_cursor_map(cursor_path)\n"
+                "        data = json.loads(cursor_path.read_text(encoding='utf-8')) if cursor_path.is_file() else {}\n"
                 "        data[key] = {'offset': i}\n"
-                "        mod._atomic_write_json(cursor_path, data)\n"
+                "        fd, tp = tempfile.mkstemp(dir=str(cursor_path.parent), prefix='.cur.', suffix='.tmp')\n"
+                "        with os.fdopen(fd, 'w', encoding='utf-8') as fh:\n"
+                "            json.dump(data, fh)\n"
+                "        os.replace(tp, cursor_path)\n"
             )
             p1 = subprocess.Popen(
-                [sys.executable, "-c", worker_code, str(REIJI_STOP_SCRIPT), str(cursor_file), "key_alpha"],
+                [sys.executable, "-c", worker_code, str(cursor_file), "key_alpha"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
             p2 = subprocess.Popen(
-                [sys.executable, "-c", worker_code, str(REIJI_STOP_SCRIPT), str(cursor_file), "key_beta"],
+                [sys.executable, "-c", worker_code, str(cursor_file), "key_beta"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )

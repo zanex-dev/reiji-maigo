@@ -245,7 +245,51 @@ def _acquire_curate_lock(lock_path: Path, *, stale_sec: float = _CURATE_LOCK_STA
         {"pid": os.getpid(), "created_epoch": round(time.time(), 3)},
         ensure_ascii=False,
     ).encode("utf-8")
-    for _ in range(2):
+    try:
+        fd = os.open(os.fspath(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        return True
+    except FileExistsError:
+        pass
+
+    if not _is_curate_lock_stale(lock_path, stale_sec=stale_sec):
+        return False
+
+    reclaim_guard = lock_path.with_name(f"{lock_path.name}.reclaim")
+    guard_fd: int | None = None
+    try:
+        guard_fd = os.open(os.fspath(reclaim_guard), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            if time.time() - float(reclaim_guard.stat().st_mtime) >= max(stale_sec, 10.0):
+                reclaim_guard.unlink()
+                guard_fd = os.open(os.fspath(reclaim_guard), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            else:
+                return False
+        except OSError:
+            return False
+    except OSError:
+        return False
+
+    try:
+        os.close(guard_fd)
+        guard_fd = None
+        if not _is_curate_lock_stale(lock_path, stale_sec=stale_sec):
+            return False
+        claimed_path = lock_path.with_name(
+            f"{lock_path.name}.stale.{os.getpid()}.{uuid.uuid4().hex}"
+        )
+        try:
+            os.replace(lock_path, claimed_path)
+        except OSError:
+            return False
+        try:
+            claimed_path.unlink()
+        except OSError:
+            pass
         try:
             fd = os.open(os.fspath(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             try:
@@ -253,23 +297,18 @@ def _acquire_curate_lock(lock_path: Path, *, stale_sec: float = _CURATE_LOCK_STA
             finally:
                 os.close(fd)
             return True
-        except FileExistsError:
-            if not _is_curate_lock_stale(lock_path, stale_sec=stale_sec):
-                return False
-            claimed_path = lock_path.with_name(
-                f"{lock_path.name}.stale.{os.getpid()}.{uuid.uuid4().hex}"
-            )
+        except OSError:
+            return False
+    finally:
+        if guard_fd is not None:
             try:
-                os.replace(lock_path, claimed_path)
-            except FileNotFoundError:
-                return False
-            except OSError:
-                return False
-            try:
-                claimed_path.unlink()
+                os.close(guard_fd)
             except OSError:
                 pass
-    return False
+        try:
+            reclaim_guard.unlink()
+        except OSError:
+            pass
 
 
 def _release_curate_lock(lock_path: Path) -> None:
