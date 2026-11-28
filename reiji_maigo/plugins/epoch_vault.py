@@ -301,6 +301,45 @@ class EpochColdVault:
     # ------------------------------------------------------------------
     # Candidate scanning
     # ------------------------------------------------------------------
+    @staticmethod
+    def _collect_protected_spans(conn: Any) -> dict[str, list[tuple[int, int]]]:
+        """Collect protected turn spans from active cards, active pool events, and pending backfills."""
+        protected_spans: dict[str, list[tuple[int, int]]] = {}
+
+        active_card_rows = conn.execute(
+            """
+            SELECT spans_json
+            FROM memory_cards
+            WHERE lifecycle_status NOT IN ('superseded', 'revoked')
+            """
+        ).fetchall()
+        for row in active_card_rows:
+            for ep, start, end in _extract_spans_from_json(row["spans_json"]):
+                protected_spans.setdefault(ep, []).append((start, end))
+
+        pool_rows = conn.execute(
+            "SELECT status, spans_json FROM pool_events"
+        ).fetchall()
+        for row in pool_rows:
+            if str(row["status"]).strip().lower() in INACTIVE_POOL_STATUSES:
+                continue
+            for ep, start, end in _extract_spans_from_json(row["spans_json"]):
+                protected_spans.setdefault(ep, []).append((start, end))
+
+        backfill_rows = conn.execute(
+            """
+            SELECT episode_id, turn_start, turn_end
+            FROM pending_backfills
+            WHERE status = 'pending'
+            """
+        ).fetchall()
+        for row in backfill_rows:
+            protected_spans.setdefault(str(row["episode_id"]), []).append(
+                (int(row["turn_start"]), int(row["turn_end"]))
+            )
+
+        return protected_spans
+
     def scan_candidates(
         self,
         engine: Any,
@@ -364,39 +403,7 @@ class EpochColdVault:
                 )
 
             # 2. Protected turn ranges from active cards, active pool, and pending backfills
-            protected_spans: dict[str, list[tuple[int, int]]] = {}
-
-            active_card_rows = conn.execute(
-                """
-                SELECT spans_json
-                FROM memory_cards
-                WHERE lifecycle_status NOT IN ('superseded', 'revoked')
-                """
-            ).fetchall()
-            for row in active_card_rows:
-                for ep, start, end in _extract_spans_from_json(row["spans_json"]):
-                    protected_spans.setdefault(ep, []).append((start, end))
-
-            pool_rows = conn.execute(
-                "SELECT status, spans_json FROM pool_events"
-            ).fetchall()
-            for row in pool_rows:
-                if str(row["status"]).strip().lower() in INACTIVE_POOL_STATUSES:
-                    continue
-                for ep, start, end in _extract_spans_from_json(row["spans_json"]):
-                    protected_spans.setdefault(ep, []).append((start, end))
-
-            backfill_rows = conn.execute(
-                """
-                SELECT episode_id, turn_start, turn_end
-                FROM pending_backfills
-                WHERE status = 'pending'
-                """
-            ).fetchall()
-            for row in backfill_rows:
-                protected_spans.setdefault(str(row["episode_id"]), []).append(
-                    (int(row["turn_start"]), int(row["turn_end"]))
-                )
+            protected_spans = self._collect_protected_spans(conn)
 
             # 3. Stale digested turns (turn_id <= watermark and not protected)
             watermark_turn_id = _resolve_effective_watermark(conn)
@@ -625,22 +632,26 @@ class EpochColdVault:
         turn_records: list[dict[str, Any]] = []
         expected_turn_hashes: dict[int, str] = {}
 
+        expected_card_state_json: dict[str, str] = {}
         with engine.db.read_connection() as conn:
             for cid in card_ids:
                 card = engine.cards.get_card(cid)
                 if card is None:
                     continue
                 meta_row = conn.execute(
-                    "SELECT created_at, updated_at FROM memory_cards WHERE card_id = ?",
+                    "SELECT created_at, updated_at, state_json FROM memory_cards WHERE card_id = ?",
                     (cid,),
                 ).fetchone()
+                if meta_row is None:
+                    continue
+                expected_card_state_json[cid] = str(meta_row["state_json"])
                 payload_sha = _sha256_bytes(_canonical_json_bytes(card.state))
                 expected_card_hashes[cid] = payload_sha
                 card_records.append(
                     {
                         **card.to_dict(),
-                        "created_at": str(meta_row["created_at"]) if meta_row else "",
-                        "updated_at": str(meta_row["updated_at"]) if meta_row else "",
+                        "created_at": str(meta_row["created_at"]),
+                        "updated_at": str(meta_row["updated_at"]),
                         "payload_sha256": payload_sha,
                     }
                 )
@@ -800,33 +811,56 @@ class EpochColdVault:
                     )
 
         # Step 4: Only after verified cold commit, tombstone hot cards & prune archived turns
+        tombstoned_card_ids: list[str] = []
+        skipped_card_ids: list[str] = []
+        pruned_turn_ids: list[int] = []
+        skipped_turn_ids: list[int] = []
+
         with engine.db.transaction() as hot_conn:
+            protected_spans = self._collect_protected_spans(hot_conn)
             for rec in card_records:
                 cid = str(rec["card_id"])
+                expected_state = expected_card_state_json.get(cid)
+                if expected_state is None:
+                    skipped_card_ids.append(cid)
+                    continue
                 stub_state = {
                     COLD_STUB_KEY: True,
                     COLD_EPOCH_ID_KEY: epoch_id,
                     COLD_PAYLOAD_SHA256_KEY: str(rec["payload_sha256"]),
                 }
-                hot_conn.execute(
+                cur = hot_conn.execute(
                     """
                     UPDATE memory_cards
                     SET state_json = ?, updated_at = ?
                     WHERE card_id = ?
+                      AND lifecycle_status IN ('superseded', 'revoked')
+                      AND state_json = ?
                     """,
                     (
                         json.dumps(stub_state, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
                         sealed_at,
                         cid,
+                        expected_state,
                     ),
                 )
+                if cur.rowcount == 0:
+                    skipped_card_ids.append(cid)
+                else:
+                    tombstoned_card_ids.append(cid)
 
-            for tid in actual_turn_ids:
+            for rec in turn_records:
+                tid = int(rec["turn_id"])
+                episode_id = str(rec["episode_id"])
+                if _is_turn_protected(episode_id, tid, protected_spans):
+                    skipped_turn_ids.append(tid)
+                    continue
                 hot_conn.execute("DELETE FROM raw_turns_fts WHERE rowid = ?", (tid,))
                 hot_conn.execute("DELETE FROM raw_turns WHERE turn_id = ?", (tid,))
+                pruned_turn_ids.append(tid)
 
         # Step 5: Refresh HMAC seal for every tombstoned card
-        for cid in actual_card_ids:
+        for cid in tombstoned_card_ids:
             engine.seal_card(cid, now_iso=sealed_at)
 
         # Step 6: Append tamper-evident audit entry
@@ -837,9 +871,13 @@ class EpochColdVault:
             tier="L0",
             detail={
                 "epoch_id": epoch_id,
-                "card_count": len(actual_card_ids),
-                "turn_count": len(actual_turn_ids),
-                "card_ids": actual_card_ids,
+                "card_count": len(tombstoned_card_ids),
+                "turn_count": len(pruned_turn_ids),
+                "card_ids": tombstoned_card_ids,
+                "skipped_cards": len(skipped_card_ids),
+                "skipped_turns": len(skipped_turn_ids),
+                "skipped_card_ids": skipped_card_ids,
+                "skipped_turn_ids": skipped_turn_ids,
                 "root_sha256": root_sha,
                 "cards_sha256": cards_sha,
                 "turns_sha256": turns_sha,
@@ -855,10 +893,14 @@ class EpochColdVault:
             "epoch_id": epoch_id,
             "sealed_at": sealed_at,
             "epoch_dir": str(final_epoch_dir),
-            "card_count": len(actual_card_ids),
-            "turn_count": len(actual_turn_ids),
-            "card_ids": actual_card_ids,
-            "turn_ids": actual_turn_ids,
+            "card_count": len(tombstoned_card_ids),
+            "turn_count": len(pruned_turn_ids),
+            "card_ids": tombstoned_card_ids,
+            "turn_ids": pruned_turn_ids,
+            "skipped_cards": len(skipped_card_ids),
+            "skipped_turns": len(skipped_turn_ids),
+            "skipped_card_ids": skipped_card_ids,
+            "skipped_turn_ids": skipped_turn_ids,
             "cards_sha256": cards_sha,
             "turns_sha256": turns_sha,
             "manifest_sha256": manifest_sha,

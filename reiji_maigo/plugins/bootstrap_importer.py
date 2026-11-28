@@ -387,7 +387,12 @@ class BootstrapImporter:
                     continue
 
                 ep_id, role, content, created_at = parsed
-                turn_trust = origin_trust or ("assistant" if role == "assistant" else "user_verified")
+                role_norm = str(role).strip().lower()
+                turn_trust = origin_trust or (
+                    "user_verified"
+                    if role_norm == "user"
+                    else ("assistant" if role_norm == "assistant" else "untrusted_external")
+                )
                 was_new, turn_id = self._import_turn_if_new(
                     source_kind="transcript_jsonl",
                     episode_id=ep_id,
@@ -528,7 +533,12 @@ class BootstrapImporter:
                     )
                     source_seq = f"{table_name}:{row['_seq']}"
 
-                    turn_trust = origin_trust or ("assistant" if role == "assistant" else "user_verified")
+                    role_norm = str(role).strip().lower()
+                    turn_trust = origin_trust or (
+                        "user_verified"
+                        if role_norm == "user"
+                        else ("assistant" if role_norm == "assistant" else "untrusted_external")
+                    )
                     was_new, turn_id = self._import_turn_if_new(
                         source_kind="legacy_sqlite",
                         episode_id=ep_id,

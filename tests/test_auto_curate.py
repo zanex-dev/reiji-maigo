@@ -271,5 +271,81 @@ class TestAutoCurate(unittest.TestCase):
             )
 
 
+class TestWin32PidAlive(unittest.TestCase):
+    def test_is_pid_alive_uses_win32_handle_types_and_last_error(self) -> None:
+        import ctypes
+        from unittest.mock import MagicMock
+
+        from reiji_maigo.swarm.coordinator import _is_pid_alive
+
+        if not hasattr(ctypes, "wintypes"):
+            self.skipTest("ctypes.wintypes unavailable on this platform")
+        from ctypes import wintypes
+
+        high_64bit_handle = 0x1_0000_0042
+        observed_handles: list[int] = []
+        exit_code_to_write = [259]
+        open_return = [high_64bit_handle]
+
+        class _FakeFn:
+            def __init__(self, impl):
+                self._impl = impl
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._impl(*args)
+
+        def _open_process(access, inherit, pid):
+            return open_return[0]
+
+        def _get_exit_code(handle, ptr):
+            observed_handles.append(handle)
+            ptr._obj.value = exit_code_to_write[0]
+            return 1
+
+        def _close_handle(handle):
+            observed_handles.append(handle)
+            return 1
+
+        fake_kernel32 = MagicMock()
+        fake_kernel32.OpenProcess = _FakeFn(_open_process)
+        fake_kernel32.GetExitCodeProcess = _FakeFn(_get_exit_code)
+        fake_kernel32.CloseHandle = _FakeFn(_close_handle)
+
+        with (
+            patch("os.name", "nt"),
+            patch("ctypes.WinDLL", return_value=fake_kernel32) as mock_windll,
+            patch("ctypes.get_last_error", return_value=5) as mock_last_err,
+        ):
+            self.assertTrue(_is_pid_alive(4242))
+            mock_windll.assert_called_with("kernel32", use_last_error=True)
+            self.assertEqual(
+                fake_kernel32.OpenProcess.argtypes,
+                [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD],
+            )
+            self.assertIs(fake_kernel32.OpenProcess.restype, wintypes.HANDLE)
+            self.assertIs(fake_kernel32.GetExitCodeProcess.argtypes[0], wintypes.HANDLE)
+            self.assertEqual(fake_kernel32.CloseHandle.argtypes, [wintypes.HANDLE])
+            self.assertEqual(observed_handles, [high_64bit_handle, high_64bit_handle])
+
+            exit_code_to_write[0] = 0
+            self.assertFalse(_is_pid_alive(4242))
+
+            open_return[0] = None
+            mock_last_err.return_value = 5
+            self.assertTrue(_is_pid_alive(4242))
+
+            mock_last_err.return_value = 87
+            self.assertFalse(_is_pid_alive(4242))
+
+    def test_is_pid_alive_current_process_and_non_positive(self) -> None:
+        from reiji_maigo.swarm.coordinator import _is_pid_alive
+
+        self.assertFalse(_is_pid_alive(0))
+        self.assertFalse(_is_pid_alive(-10))
+        self.assertTrue(_is_pid_alive(os.getpid()))
+
+
 if __name__ == "__main__":
     unittest.main()

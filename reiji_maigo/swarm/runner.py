@@ -9,6 +9,7 @@ All swarm calls are strictly stateless, single-turn shadow invocations:
 from __future__ import annotations
 
 import hashlib
+import http.client
 import inspect
 import json
 import os
@@ -330,6 +331,10 @@ class HttpFlashRunner:
         except urllib.error.URLError as exc:
             raise SwarmRunnerError(
                 f"Flash network error for role={_role!r} at {endpoint}: {exc.reason}"
+            ) from exc
+        except (TimeoutError, OSError, http.client.HTTPException) as exc:
+            raise SwarmRunnerError(
+                f"Flash transport error for role={_role!r} at {endpoint}: {exc}"
             ) from exc
         elapsed_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
 

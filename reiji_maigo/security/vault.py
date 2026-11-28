@@ -446,6 +446,96 @@ def _validate_member_name(name: str) -> None:
         raise ValueError(f"Unsafe archive member path rejected: {name!r}")
 
 
+def _sync_audit_anchor_sidecar(db_file: Path, signing_key: bytes) -> None:
+    """Synchronize ``<db_file>.audit_anchor`` from a verified imported SQLite database."""
+    sidecar_path = Path(f"{db_file}.audit_anchor")
+    conn = sqlite3.connect(str(db_file))
+    try:
+        has_anchor_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_chain_anchor'"
+        ).fetchone()
+        has_chain_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_chain'"
+        ).fetchone()
+        anchor_row = (
+            conn.execute(
+                "SELECT head_seq, head_hash, mac FROM audit_chain_anchor WHERE id = 1"
+            ).fetchone()
+            if has_anchor_tbl is not None
+            else None
+        )
+        chain_row = (
+            conn.execute(
+                "SELECT seq, entry_hash FROM audit_chain ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            if has_chain_tbl is not None
+            else None
+        )
+    finally:
+        conn.close()
+
+    if anchor_row is None or chain_row is None:
+        if chain_row is None:
+            try:
+                sidecar_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return
+
+    head_seq = int(anchor_row[0])
+    head_hash = str(anchor_row[1])
+    stored_mac = str(anchor_row[2])
+    if head_seq != int(chain_row[0]) or not hmac.compare_digest(head_hash, str(chain_row[1])):
+        return
+
+    mac_payload = json.dumps(
+        {
+            "domain": "audit_chain_anchor:v1",
+            "head_seq": head_seq,
+            "head_hash": head_hash,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    expected_mac = hmac.new(signing_key, mac_payload, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(stored_mac, expected_mac):
+        return
+
+    sidecar_bytes = json.dumps(
+        {"head_seq": head_seq, "head_hash": head_hash, "mac": stored_mac},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    fd, tmp_sc = tempfile.mkstemp(
+        prefix=f".{sidecar_path.name}.",
+        suffix=".tmp",
+        dir=str(sidecar_path.parent),
+    )
+    tmp_sc_path = Path(tmp_sc)
+    try:
+        try:
+            os.chmod(tmp_sc_path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(sidecar_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_sc_path, sidecar_path)
+        try:
+            os.chmod(sidecar_path, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            tmp_sc_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _backup_sqlite_consistent(src_db: Path, dst_db: Path) -> None:
     src_conn = sqlite3.connect(str(src_db))
     dst_conn = sqlite3.connect(str(dst_db))
@@ -701,22 +791,23 @@ def import_safe_bundle(
         entry_written = 0
         header_sample = bytearray()
         try:
-            with zf.open(db_info, "r") as src_f, os.fdopen(fd, "wb") as dst_f:
-                while True:
-                    chunk = src_f.read(_STREAM_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    total_streamed += len(chunk)
-                    entry_written += len(chunk)
-                    if total_streamed > max_total_bytes:
-                        raise ValueError("Streamed bytes exceeded safety limit")
-                    if len(header_sample) < len(_SQLITE_MAGIC):
-                        need = len(_SQLITE_MAGIC) - len(header_sample)
-                        header_sample.extend(chunk[:need])
-                    hasher.update(chunk)
-                    dst_f.write(chunk)
-                dst_f.flush()
-                os.fsync(dst_f.fileno())
+            with os.fdopen(fd, "wb") as dst_f:
+                with zf.open(db_info, "r") as src_f:
+                    while True:
+                        chunk = src_f.read(_STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        total_streamed += len(chunk)
+                        entry_written += len(chunk)
+                        if total_streamed > max_total_bytes:
+                            raise ValueError("Streamed bytes exceeded safety limit")
+                        if len(header_sample) < len(_SQLITE_MAGIC):
+                            need = len(_SQLITE_MAGIC) - len(header_sample)
+                            header_sample.extend(chunk[:need])
+                        hasher.update(chunk)
+                        dst_f.write(chunk)
+                    dst_f.flush()
+                    os.fsync(dst_f.fileno())
 
             actual_sha256 = hasher.hexdigest()
             if entry_written != expected_size or not hmac.compare_digest(
@@ -726,6 +817,20 @@ def import_safe_bundle(
 
             if entry_written > 0 and bytes(header_sample) != _SQLITE_MAGIC:
                 raise ValueError("Bundle database payload is not a valid SQLite file")
+
+            def _remove_sidecars_before_replace() -> None:
+                for sidecar_suffix in ("-wal", "-shm"):
+                    sidecar_path = f"{real_dst_file}{sidecar_suffix}"
+                    try:
+                        os.remove(sidecar_path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        err_cls = PermissionError if isinstance(exc, PermissionError) else OSError
+                        raise err_cls(
+                            f"Target database is in use; cannot remove sidecar "
+                            f"{sidecar_path}: {exc}"
+                        ) from exc
 
             if os.path.exists(real_dst_file):
                 existing_sha256, _ = _file_sha256_hex(Path(real_dst_file))
@@ -744,7 +849,9 @@ def import_safe_bundle(
                     raise FileExistsError(
                         f"Refusing to overwrite modified local database: {dst_path}"
                     )
+                _remove_sidecars_before_replace()
                 os.replace(tmp_path, real_dst_file)
+                _sync_audit_anchor_sidecar(Path(real_dst_file), key_bytes)
                 return {
                     "status": "overwritten",
                     "reused": False,
@@ -754,7 +861,9 @@ def import_safe_bundle(
                     "manifest": manifest_doc,
                 }
 
+            _remove_sidecars_before_replace()
             os.replace(tmp_path, real_dst_file)
+            _sync_audit_anchor_sidecar(Path(real_dst_file), key_bytes)
             return {
                 "status": "imported",
                 "reused": False,

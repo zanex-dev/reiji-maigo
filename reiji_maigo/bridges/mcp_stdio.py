@@ -28,6 +28,7 @@ JSONRPC_VERSION: str = "2.0"
 SUPPORTED_MCP_VERSIONS: tuple[str, ...] = ("2025-03-26", "2024-11-05")
 DEFAULT_MCP_VERSION: str = "2024-11-05"
 VALID_FRAMINGS: frozenset[str] = frozenset({"auto", "ndjson", "lsp"})
+MAX_MESSAGE_BYTES: int = 16 * 1024 * 1024
 
 # Standard JSON-RPC 2.0 & MCP error codes
 ERR_PARSE_ERROR: int = -32700
@@ -38,7 +39,7 @@ ERR_INTERNAL_ERROR: int = -32603
 ERR_RESOURCE_NOT_FOUND: int = -32002
 ERR_FORBIDDEN_READ_ONLY: int = -32003
 
-MUTATING_TOOL_NAMES: frozenset[str] = frozenset({"reiji_update_pool"})
+MUTATING_TOOL_NAMES: frozenset[str] = frozenset({"reiji_update_pool", "reiji_scout_deep"})
 
 _TOKEN_RE = re.compile(r"[0-9A-Za-z_\u4e00-\u9fff]{2,}")
 
@@ -280,6 +281,12 @@ def _read_next_frame(
         return ("lsp", None, f"Invalid Content-Length header: {length_raw!r}")
     if content_length < 0:
         return ("lsp", None, f"Negative Content-Length header: {content_length}")
+    if content_length > MAX_MESSAGE_BYTES:
+        return (
+            "lsp",
+            None,
+            f"Content-Length exceeds maximum allowed size: {content_length} > {MAX_MESSAGE_BYTES}",
+        )
 
     payload = _read_exact_bytes(stream, content_length, binary)
     if len(payload) < content_length:

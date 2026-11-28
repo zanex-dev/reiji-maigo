@@ -20,7 +20,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from reiji_maigo import SourceSpan
+from reiji_maigo import LOCKED_DOMAINS, SourceSpan
 from reiji_maigo.swarm.guards import ScoutCapabilities
 from reiji_maigo.swarm.runner import SwarmModelRunner
 
@@ -514,15 +514,32 @@ class ScoutAgent:
 
             new_observations_added = False
             for raw_action in next_actions[:_MAX_ACTIONS_PER_ROUND]:
-                outcome, dedup_key = self._execute_readonly_action(
-                    raw_action,
-                    default_domain=domain,
-                    executed_action_keys=executed_action_keys,
-                    scanned_turns=scanned_turns,
-                    scanned_detail_tokens=scanned_detail_tokens,
-                    scanned_note_tokens=scanned_note_tokens,
-                    scanned_shell_tokens=scanned_shell_tokens,
-                )
+                if not isinstance(raw_action, Mapping):
+                    action_results.append(
+                        {"action": "unknown", "error": "invalid action payload"}
+                    )
+                    actions_log.append("unknown")
+                    new_observations_added = True
+                    continue
+                try:
+                    outcome, dedup_key = self._execute_readonly_action(
+                        raw_action,
+                        default_domain=domain,
+                        executed_action_keys=executed_action_keys,
+                        scanned_turns=scanned_turns,
+                        scanned_detail_tokens=scanned_detail_tokens,
+                        scanned_note_tokens=scanned_note_tokens,
+                        scanned_shell_tokens=scanned_shell_tokens,
+                    )
+                except (ValueError, TypeError) as exc:
+                    action_name = (
+                        str(raw_action.get("action") or "unknown").strip() or "unknown"
+                    )
+                    outcome = {
+                        "action": action_name,
+                        "error": str(exc) or type(exc).__name__,
+                    }
+                    dedup_key = None
                 if outcome is not None:
                     action_results.append(outcome)
                     actions_log.append(str(outcome.get("action", "unknown")))
@@ -860,23 +877,62 @@ class ScoutAgent:
             }, dedup_key
 
         if action_name == "recall_by_tags":
-            raw_tags = raw_action.get("tags") or ()
-            tags = [str(t).strip() for t in raw_tags if str(t).strip()]
-            target_domain = raw_action.get("domain", default_domain)
-            if target_domain is not None:
-                target_domain = str(target_domain).strip() or None
+            raw_tags = raw_action.get("tags")
+            if raw_tags is None:
+                return {"action": action_name, "error": "missing tags"}, None
+            if isinstance(raw_tags, (str, bytes, bytearray)) or not isinstance(
+                raw_tags, (list, tuple)
+            ):
+                return {
+                    "action": action_name,
+                    "error": "invalid tags: expected list or tuple",
+                }, None
+            tags = [
+                str(t).strip()
+                for t in raw_tags
+                if t is not None
+                and not isinstance(
+                    t, (Mapping, list, tuple, set, frozenset, bytes, bytearray)
+                )
+                and str(t).strip()
+            ]
+            raw_domain = raw_action.get("domain", default_domain)
+            if raw_domain is None:
+                target_domain = None
+            elif not isinstance(raw_domain, str):
+                return {
+                    "action": action_name,
+                    "error": f"invalid domain: {raw_domain!r}",
+                }, None
+            else:
+                cleaned_domain = raw_domain.strip()
+                if not cleaned_domain:
+                    target_domain = None
+                elif cleaned_domain not in LOCKED_DOMAINS:
+                    return {
+                        "action": action_name,
+                        "error": f"invalid domain: {cleaned_domain}",
+                    }, None
+                else:
+                    target_domain = cleaned_domain
             top_k = _bounded_int(raw_action.get("top_k"), default=5, minimum=1, maximum=10)
             if not tags:
                 return {"action": action_name, "error": "missing tags"}, None
             dedup_key = f"recall_by_tags:{target_domain}:{','.join(sorted(t.lower() for t in tags))}:{top_k}"
             if dedup_key in executed_action_keys:
                 return None, None
-            cards = self._caps.recall_level1(
-                target_domain,
-                tags,
-                min_tag_hits=1,
-                top_k=top_k,
-            )
+            try:
+                cards = self._caps.recall_level1(
+                    target_domain,
+                    tags,
+                    min_tag_hits=1,
+                    top_k=top_k,
+                )
+            except (ValueError, TypeError) as exc:
+                return {
+                    "action": action_name,
+                    "error": str(exc) or type(exc).__name__,
+                }, None
             shells: list[dict[str, Any]] = []
             details: dict[str, str] = {}
             for card in cards or ():

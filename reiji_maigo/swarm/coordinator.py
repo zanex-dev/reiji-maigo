@@ -25,6 +25,7 @@ from pathlib import Path
 import threading
 import time
 from typing import TYPE_CHECKING, Any
+import uuid
 
 from reiji_maigo.swarm.archivist import (
     ARCHIVIST_L0_PREFIX,
@@ -166,21 +167,35 @@ def _is_pid_alive(pid: int) -> bool:
         return False
     if os.name == "nt":
         try:
-            kernel32 = ctypes.windll.kernel32
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_process = kernel32.OpenProcess
+            open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            open_process.restype = wintypes.HANDLE
+
+            get_exit_code = kernel32.GetExitCodeProcess
+            get_exit_code.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            get_exit_code.restype = wintypes.BOOL
+
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = [wintypes.HANDLE]
+            close_handle.restype = wintypes.BOOL
+
             process_query_limited = 0x1000
             still_active = 259
-            handle = kernel32.OpenProcess(process_query_limited, False, int(pid))
+            handle = open_process(process_query_limited, False, int(pid))
             if not handle:
-                err = kernel32.GetLastError()
+                err = ctypes.get_last_error()
                 # ERROR_ACCESS_DENIED (5) means process exists but we lack query rights.
                 return err == 5
             try:
-                exit_code = ctypes.c_ulong(0)
-                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                exit_code = wintypes.DWORD(0)
+                if get_exit_code(handle, ctypes.byref(exit_code)):
                     return int(exit_code.value) == still_active
                 return True
             finally:
-                kernel32.CloseHandle(handle)
+                close_handle(handle)
         except Exception:
             return True
     try:
@@ -241,12 +256,19 @@ def _acquire_curate_lock(lock_path: Path, *, stale_sec: float = _CURATE_LOCK_STA
         except FileExistsError:
             if not _is_curate_lock_stale(lock_path, stale_sec=stale_sec):
                 return False
+            claimed_path = lock_path.with_name(
+                f"{lock_path.name}.stale.{os.getpid()}.{uuid.uuid4().hex}"
+            )
             try:
-                lock_path.unlink()
+                os.replace(lock_path, claimed_path)
             except FileNotFoundError:
-                pass
+                return False
             except OSError:
                 return False
+            try:
+                claimed_path.unlink()
+            except OSError:
+                pass
     return False
 
 
@@ -872,18 +894,30 @@ class SwarmCoordinator:
             roi_mult_str = "N/A"
 
         cv_epochs = _safe_int(
-            cold_vault.get("epochs_count", cold_vault.get("epochs", 0))
+            cold_vault.get(
+                "epoch_count",
+                cold_vault.get("epochs_count", cold_vault.get("epochs", 0)),
+            )
         )
         cv_cards = _safe_int(
-            cold_vault.get("archived_cards_count", cold_vault.get("cards_count", 0))
+            cold_vault.get(
+                "sealed_cards",
+                cold_vault.get("archived_cards_count", cold_vault.get("cards_count", 0)),
+            )
         )
         cv_turns = _safe_int(
-            cold_vault.get("archived_turns_count", cold_vault.get("turns_count", 0))
+            cold_vault.get(
+                "sealed_turns",
+                cold_vault.get("archived_turns_count", cold_vault.get("turns_count", 0)),
+            )
         )
         cv_stubs = _safe_int(
             cold_vault.get(
-                "cold_stubs_count",
-                cold_vault.get("hot_cold_stubs", cold_vault.get("cold_stubs", 0)),
+                "hot_stub_cards",
+                cold_vault.get(
+                    "cold_stubs_count",
+                    cold_vault.get("hot_cold_stubs", cold_vault.get("cold_stubs", 0)),
+                ),
             )
         )
 

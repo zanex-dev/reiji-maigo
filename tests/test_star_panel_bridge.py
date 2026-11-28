@@ -463,6 +463,7 @@ class TestStarPanelBridgePlugin(unittest.TestCase):
             "        builder = host.tabs[0]['builder']\n"
             "        frame = builder(root)\n"
             "        root.update_idletasks()\n"
+            "        assert frame.winfo_manager() == 'pack', f'expected pack, got {frame.winfo_manager()!r}'\n"
             "        l1_listbox = frame._reiji_l1_listbox\n"
             "        assert l1_listbox.size() == 2, f'expected 2, got {l1_listbox.size()}'\n"
             "        l1_listbox.selection_set(0)\n"

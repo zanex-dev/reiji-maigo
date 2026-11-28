@@ -6,6 +6,26 @@
 
 日志格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0 (SemVer)](https://semver.org/lang/zh-CN/)。
 
+## [0.3.0] - 2026-11-29 — 三大微内核认知互通合体、自动整备、Unicode v3 全语种检索与红队对抗安全加固
+
+在严守**零第三方依赖（`dependencies = []`）**、**仓间零硬耦合**与 **100% 锁定 `L0` Prompt KV 缓存前缀**的前提下，正式打通 **零时迷子（`reiji-maigo`）× 忍野忍（`shinobu-core`）× 螺旋风琴（`rasen-fuukin`）** 的运行时隔离边界，并同步完成全语种 `v3` 分词升级与四层安全装甲对抗加固。
+
+### 三大系统零耦合认知中枢互通 (`Shinobu × Reiji-Maigo × Rasen-Fuukin`)
+- **伴侣宿主统一记忆脊柱与 `before_turn` 尾部零污染注入（`reiji_maigo/bridges/shinobu.py`）**：
+  - `ReijiShinobuPlugin` 在生产宿主环境默认对齐全局主目录（`~/.reiji_maigo`），使 CLI、MCP 与伴侣运行时共享同一双时态记忆脊柱；挂载时平滑接管旧版内置记忆工具，在 `before_turn` 阶段仅向消息序列尾部按需注入关联工作记忆（零污染 `L0` 前缀），并将 `done` / `episode_consolidated` / `episode_archived` 钩子异步非阻塞派发给三蜂。
+- **跨进程冷却节流 `auto_curate`、自动 ROI 记账与螺旋风琴双向闭环（`swarm/coordinator.py`, `engine.py`, `cli.py`）**：
+  - 新增带跨进程文件锁与冷却节流的 `SwarmCoordinator.auto_curate()`（`reiji swarm auto-curate`），活跃记忆卡召回命中时按卡去重自动记入 `roi.window_saved` 节省收益，并补齐无插件裸核模式下 `hybrid_recall` 平滑回退；
+  - 与螺旋风琴实现双向状态联动：已撤销/覆写/过期的前瞻记忆卡自动停止触发音钉，前瞻意图兑现结单后自动反向回写记忆流水。
+
+### 四层零信任装甲对抗加固、并发一致性与 Schema `v3`
+- **外部防截断审计锚点与 `L1` 管理员强鉴权（`security/audit_gate.py`, `security/vault.py`, `security/loopback_guard.py`）**：
+  - 新增 `audit_chain_anchor` 与权限 `0600` 的外部 `HMAC-SHA256` 伴生锚点文件 `<db>.audit_anchor`（`import_safe_bundle` 导入同步落盘），彻底阻断审计表尾部截断与自重签篡改；`approve_review()` / `reject_review()` 强制校验 `_admin_actors` 管理员身份并在坏 JSON 异常时原子回退 `pending`；回环网关硬拦截重复 `Host` / `Origin` / `Sec-Fetch-Site` 与鉴权头（`403`），`Stdio MCP` 增加 `16 MiB` 最大帧长硬限。
+- **入库净水闸、导入器防权限洗白与三蜂状态机防串扰（`security/sanitizer.py`, `plugins/bootstrap_importer.py`, `swarm/*.py`）**：
+  - 扩展媒体路径正则覆盖中日韩/空格引号文件名并拦截伪造 `[Scout Briefing ...]` 系统头；收紧 `bootstrap_importer` 角色映射防止 `tool` / `function` / `external` 输出被洗白为 `user_verified`；修复馆长蜂误将 `L1` 待审拒绝记为已覆写、禁止速记蜂写入已离池事件并加固侦察蜂参数校验。
+- **Schema `v3` 全语种分词、卡片 `CAS` 流转与 `read_span` 核心行保活（`storage/tokenizer.py`, `migrations.py`, `sqlite_engine.py`, `cards/card_store.py`, `plugins/thermal_sync.py`）**：
+  - 升级至 `CURRENT_SCHEMA_VERSION = 3`，支持 NFKD 重音折叠与拉丁/韩文/日文假名/西里尔文/CJK 双字混合分词并幂等重建 `FTS5`；`read_span()` 优先保活核心命中行并补齐初始化异常句柄回收；`revoke_card()` / `supersede_card()` 增加 `active` 状态 `CAS` 断言；`ThermalSyncManager` 补齐跨进程游标锁与完整换行对齐推进。
+- **双模验证**：裸核模式（`REIJI_MAIGO_DISABLE_PLUGINS=1`）与 7 插件全开模式单测及洁净室门禁扩容至 **`330/330` 全绿通过**。
+
 ## [0.2.1] - 2026-11-27 — 插件入口与版本元数据补丁
 
 ### 修复

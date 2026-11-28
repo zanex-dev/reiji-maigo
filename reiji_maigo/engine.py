@@ -13,7 +13,7 @@ import uuid
 from reiji_maigo.cards.card_store import CardStore
 from reiji_maigo.core.contracts import MemoryCard, PoolEvent, SourceSpan
 from reiji_maigo.core.kernel import ReijiKernel
-from reiji_maigo.pool.active_pool import ActivePool, VALID_SCOPES
+from reiji_maigo.pool.active_pool import ActivePool, OFF_POOL_STATUSES, VALID_SCOPES
 from reiji_maigo.security import (
     AAD_CARD,
     DEFAULT_VAULT_FILENAME,
@@ -163,56 +163,63 @@ class ReijiMemoryEngine:
         )
         self.db: ReijiDatabase = ReijiDatabase(resolved_db_path)
 
-        # Resolve SecretVault without ever leaking writes to the user's real home in :memory: tests.
-        is_memory_db = str(resolved_db_path) == ":memory:"
-        default_user_home = Path.home() / ".reiji_maigo"
-        if vault_path is not None:
-            self.vault: SecretVault = SecretVault(vault_path)
-        elif is_memory_db and home is None and (
-            kernel is None or self.home == default_user_home
-        ):
-            self.vault = _EphemeralSecretVault()
-        elif not is_memory_db and home is None and kernel is None:
-            self.vault = SecretVault(
-                Path(resolved_db_path).resolve().parent / DEFAULT_VAULT_FILENAME
+        try:
+            # Resolve SecretVault without ever leaking writes to the user's real home in :memory: tests.
+            is_memory_db = str(resolved_db_path) == ":memory:"
+            default_user_home = Path.home() / ".reiji_maigo"
+            if vault_path is not None:
+                self.vault: SecretVault = SecretVault(vault_path)
+            elif is_memory_db and home is None and (
+                kernel is None or self.home == default_user_home
+            ):
+                self.vault = _EphemeralSecretVault()
+            elif not is_memory_db and home is None and kernel is None:
+                self.vault = SecretVault(
+                    Path(resolved_db_path).resolve().parent / DEFAULT_VAULT_FILENAME
+                )
+            else:
+                self.vault = SecretVault(self.home / DEFAULT_VAULT_FILENAME)
+
+            self._credited_card_ids: set[str] = set()
+
+            if signing_key is not None:
+                if not isinstance(signing_key, (bytes, bytearray)) or not signing_key:
+                    raise ValueError("signing_key must be non-empty bytes or None")
+                self._signing_key: bytes = bytes(signing_key)
+            else:
+                self._signing_key = self.vault.get_or_create_signing_key()
+
+            ensure_security_tables(self.db)
+            self.audit: AuditChainLedger = AuditChainLedger(
+                self.db,
+                signing_key=self._signing_key,
             )
-        else:
-            self.vault = SecretVault(self.home / DEFAULT_VAULT_FILENAME)
+            self.approval_gate: MutationApprovalGate = MutationApprovalGate(
+                self.db,
+                ledger=self.audit,
+                signing_key=self._signing_key,
+            )
 
-        self._credited_card_ids: set[str] = set()
+            self.pool: ActivePool = ActivePool(
+                self.db,
+                max_events=max_events,
+                max_tokens=max_tokens,
+            )
+            self.cards: CardStore = _SealedCardStore(
+                self.db,
+                on_card_mutated=self.seal_card,
+            )
+            if load_plugins:
+                self.kernel.load_plugins()
+                from reiji_maigo.plugins import register_builtin_plugins
 
-        if signing_key is not None:
-            if not isinstance(signing_key, (bytes, bytearray)) or not signing_key:
-                raise ValueError("signing_key must be non-empty bytes or None")
-            self._signing_key: bytes = bytes(signing_key)
-        else:
-            self._signing_key = self.vault.get_or_create_signing_key()
-
-        ensure_security_tables(self.db)
-        self.audit: AuditChainLedger = AuditChainLedger(
-            self.db,
-            signing_key=self._signing_key,
-        )
-        self.approval_gate: MutationApprovalGate = MutationApprovalGate(
-            self.db,
-            ledger=self.audit,
-            signing_key=self._signing_key,
-        )
-
-        self.pool: ActivePool = ActivePool(
-            self.db,
-            max_events=max_events,
-            max_tokens=max_tokens,
-        )
-        self.cards: CardStore = _SealedCardStore(
-            self.db,
-            on_card_mutated=self.seal_card,
-        )
-        if load_plugins:
-            self.kernel.load_plugins()
-            from reiji_maigo.plugins import register_builtin_plugins
-
-            register_builtin_plugins(self.kernel)
+                register_builtin_plugins(self.kernel)
+        except BaseException:
+            try:
+                self.db.close()
+            except Exception:
+                pass
+            raise
 
     def close(self) -> None:
         """Close the underlying SQLite database connection."""
@@ -254,6 +261,10 @@ class ReijiMemoryEngine:
         ev = self.pool.get_event(event_id)
         if ev is None:
             raise KeyError(f"PoolEvent not found: {event_id!r}")
+        if ev.status in OFF_POOL_STATUSES:
+            raise ValueError(
+                f"PoolEvent {event_id!r} is already off-pool (status={ev.status!r}) and cannot be archived again"
+            )
         if not ev.spans:
             raise ValueError(f"PoolEvent {event_id!r} has no bound SourceSpan")
 

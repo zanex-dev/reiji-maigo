@@ -111,58 +111,65 @@ class ReijiShinobuPlugin:
         self._debounce_sec: float = float(debounce_sec)
         self._load_plugins: bool = bool(load_plugins)
         self._prefer_global_home: bool = bool(prefer_global_home)
+        self._lifecycle_lock = threading.RLock()
         self._bg_lock = threading.Lock()
         self._bg_threads: list[threading.Thread] = []
         self._closed: bool = False
 
     def get_engine(self, kernel: Any = None) -> ReijiMemoryEngine:
         """Lazily initialize or return the bound ReijiMemoryEngine."""
-        if self._engine is None:
-            resolved_home = self._home
-            env_home = os.environ.get("REIJI_MAIGO_HOME", "").strip()
-            if resolved_home is None and not env_home:
-                if self._prefer_global_home:
-                    resolved_home = Path.home() / ".reiji_maigo"
-                elif kernel is not None:
-                    kernel_home = getattr(kernel, "home", None)
-                    if kernel_home is not None:
-                        isolated = (
-                            os.environ.get("SHINOBU_ISOLATED_PLUGIN_HOMES", "")
-                            .strip()
-                            .lower()
-                            in {"1", "true", "yes", "on"}
-                        )
-                        try:
-                            is_prod_shinobu = (
-                                Path(kernel_home).expanduser().resolve()
-                                == (Path.home() / ".shinobu").resolve()
+        with self._lifecycle_lock:
+            if self._closed:
+                raise RuntimeError("ReijiShinobuPlugin is closed")
+            if self._engine is None:
+                resolved_home = self._home
+                env_home = os.environ.get("REIJI_MAIGO_HOME", "").strip()
+                if resolved_home is None and not env_home:
+                    if self._prefer_global_home:
+                        resolved_home = Path.home() / ".reiji_maigo"
+                    elif kernel is not None:
+                        kernel_home = getattr(kernel, "home", None)
+                        if kernel_home is not None:
+                            isolated = (
+                                os.environ.get("SHINOBU_ISOLATED_PLUGIN_HOMES", "")
+                                .strip()
+                                .lower()
+                                in {"1", "true", "yes", "on"}
                             )
-                        except OSError:
-                            is_prod_shinobu = False
-                        if is_prod_shinobu and not isolated:
-                            resolved_home = None
-                        else:
-                            resolved_home = Path(kernel_home) / "reiji_maigo"
-            self._engine = ReijiMemoryEngine(
-                home=resolved_home,
-                db_path=self._db_path,
-                load_plugins=self._load_plugins,
-            )
-            self._owns_engine = True
-        return self._engine
+                            try:
+                                is_prod_shinobu = (
+                                    Path(kernel_home).expanduser().resolve()
+                                    == (Path.home() / ".shinobu").resolve()
+                                )
+                            except OSError:
+                                is_prod_shinobu = False
+                            if is_prod_shinobu and not isolated:
+                                resolved_home = None
+                            else:
+                                resolved_home = Path(kernel_home) / "reiji_maigo"
+                self._engine = ReijiMemoryEngine(
+                    home=resolved_home,
+                    db_path=self._db_path,
+                    load_plugins=self._load_plugins,
+                )
+                self._owns_engine = True
+            return self._engine
 
     def get_coordinator(self, kernel: Any = None) -> SwarmCoordinator:
         """Lazily initialize or return the bound SwarmCoordinator."""
-        if self._coordinator is None:
-            engine = self.get_engine(kernel)
-            self._coordinator = SwarmCoordinator(
-                engine,
-                runner=self._runner,
-                async_scribe=self._async_scribe,
-                debounce_sec=self._debounce_sec,
-            )
-            self._owns_coordinator = True
-        return self._coordinator
+        with self._lifecycle_lock:
+            if self._closed:
+                raise RuntimeError("ReijiShinobuPlugin is closed")
+            if self._coordinator is None:
+                engine = self.get_engine(kernel)
+                self._coordinator = SwarmCoordinator(
+                    engine,
+                    runner=self._runner,
+                    async_scribe=self._async_scribe,
+                    debounce_sec=self._debounce_sec,
+                )
+                self._owns_coordinator = True
+            return self._coordinator
 
     def _spawn_archive_curate(
         self,
@@ -193,26 +200,33 @@ class ReijiShinobuPlugin:
 
         return {"scheduled": True, "mode": "background"}
 
-    def close(self) -> None:
+    def close(self, *, timeout: float = 20.0) -> None:
         """Close managed coordinator and engine if owned by this plugin."""
-        with self._bg_lock:
-            self._closed = True
-            pending_threads = list(self._bg_threads)
-            self._bg_threads.clear()
+        with self._lifecycle_lock:
+            with self._bg_lock:
+                self._closed = True
+                pending_threads = list(self._bg_threads)
+                self._bg_threads.clear()
+            coordinator = self._coordinator if self._owns_coordinator else None
+            if self._owns_coordinator:
+                self._coordinator = None
+            engine = self._engine if self._owns_engine else None
+            if self._owns_engine:
+                self._engine = None
         current = threading.current_thread()
         for thread in pending_threads:
             if thread is not current and thread.is_alive():
-                thread.join(timeout=5.0)
-        if self._coordinator is not None and self._owns_coordinator:
-            self._coordinator.close()
-            self._coordinator = None
-        if self._engine is not None and self._owns_engine:
-            self._engine.close()
-            self._engine = None
+                thread.join(timeout=timeout)
+        try:
+            if coordinator is not None:
+                coordinator.close(timeout=timeout)
+        finally:
+            if engine is not None:
+                engine.close()
 
     def __del__(self) -> None:
         try:
-            self.close()
+            self.close(timeout=0)
         except Exception:
             pass
 
@@ -729,10 +743,17 @@ class ReijiShinobuPlugin:
             )
         return copied
 
-    def register_hooks(self, bus: Any) -> list[Any]:
+    def register_hooks(self, bus: Any, kernel: Any = None) -> list[Any]:
         """Attach turn-recording, snapshot, trailing-memory, Scribe, and Archivist hooks onto a host HookBus."""
-        engine = self.get_engine()
-        coordinator = self.get_coordinator()
+
+        def _resolve_kernel() -> Any:
+            return kernel if kernel is not None else getattr(bus, "kernel", None)
+
+        def _get_engine() -> ReijiMemoryEngine:
+            return self.get_engine(_resolve_kernel())
+
+        def _get_coordinator() -> SwarmCoordinator:
+            return self.get_coordinator(_resolve_kernel())
 
         def _extract_data(payload: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
             return _extract_event_data(payload, kwargs)
@@ -754,6 +775,7 @@ class ReijiShinobuPlugin:
             except (TypeError, ValueError):
                 top_k = 2
             include_pool = bool(data.get("include_pool", True))
+            _get_engine()
             return self.inject_trailing_memory(
                 raw_messages,
                 query=query,
@@ -769,7 +791,7 @@ class ReijiShinobuPlugin:
             content = data.get("content")
             if isinstance(episode_id, str) and isinstance(role, str) and isinstance(content, str):
                 trust = _resolve_origin_trust(role, data.get("origin_trust"))
-                return coordinator.on_turn_completed(
+                return _get_coordinator().on_turn_completed(
                     episode_id,
                     role,
                     content,
@@ -779,9 +801,10 @@ class ReijiShinobuPlugin:
             return None
 
         def _on_session_start(*_args: Any, **_kwargs: Any) -> str:
-            return engine.pool_snapshot()
+            return _get_engine().pool_snapshot()
 
         def _on_done(payload: Any = None, **kwargs: Any) -> dict[str, Any]:
+            coordinator = _get_coordinator()
             data = _extract_data(payload, kwargs)
             episode_id = str(
                 data.get("episode_id")
@@ -818,6 +841,13 @@ class ReijiShinobuPlugin:
                     or data.get("response")
                     or data.get("reply")
                 )
+                if (
+                    not (isinstance(asst_msg, str) and asst_msg.strip())
+                    and isinstance(user_msg, str)
+                    and user_msg.strip()
+                    and str(data.get("role") or "").strip().lower() != "user"
+                ):
+                    asst_msg = data.get("text") or data.get("content")
                 if isinstance(user_msg, str) and user_msg.strip():
                     recorded_ids.append(
                         coordinator.on_turn_completed(
@@ -871,6 +901,7 @@ class ReijiShinobuPlugin:
             }
 
         def _on_episode_consolidated(payload: Any = None, **kwargs: Any) -> Any:
+            coordinator = _get_coordinator()
             data = _extract_data(payload, kwargs)
             if not coordinator.is_configured:
                 return None
@@ -880,6 +911,7 @@ class ReijiShinobuPlugin:
                 return None
 
         def _on_episode_archived(payload: Any = None, **kwargs: Any) -> Any:
+            coordinator = _get_coordinator()
             data = _extract_data(payload, kwargs)
             now_iso = data.get("now_iso")
             resolved_now = now_iso if isinstance(now_iso, str) and now_iso.strip() else None
@@ -887,8 +919,13 @@ class ReijiShinobuPlugin:
 
         def _on_fact_upserted(payload: Any = None, **kwargs: Any) -> int | None:
             data = _extract_data(payload, kwargs)
+            nested = data.get("fact") if isinstance(data.get("fact"), Mapping) else {}
             raw_key = data.get("key")
+            if raw_key is None:
+                raw_key = nested.get("key")
             raw_value = data.get("value")
+            if raw_value is None:
+                raw_value = nested.get("value")
             if raw_key is None or raw_value is None:
                 return None
             key_str = str(raw_key).strip()
@@ -896,13 +933,17 @@ class ReijiShinobuPlugin:
             if not key_str or not val_str:
                 return None
             raw_ep = data.get("episode_id")
+            if not (isinstance(raw_ep, str) and raw_ep.strip()):
+                raw_ep = nested.get("episode_id")
+            if not (isinstance(raw_ep, str) and raw_ep.strip()):
+                raw_ep = nested.get("source_episode")
             episode_id = (
                 raw_ep.strip()
                 if isinstance(raw_ep, str) and raw_ep.strip()
                 else "shinobu:facts"
             )
             record_turn = bool(data.get("record_turn", True))
-            return coordinator.on_turn_completed(
+            return _get_coordinator().on_turn_completed(
                 episode_id,
                 "user",
                 f"{key_str}: {val_str}",
@@ -926,7 +967,7 @@ class ReijiShinobuPlugin:
             if not isinstance(domain, str) or not domain.strip():
                 domain = None
             try:
-                hits = engine.hybrid_recall(
+                hits = _get_engine().hybrid_recall(
                     raw_query.strip(),
                     domain=domain,
                     top_k=limit,

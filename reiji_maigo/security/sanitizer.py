@@ -154,13 +154,16 @@ _MEDIA_PATH_RE: re.Pattern[str] = re.compile(
     r"[^\"'\r\n<>|/\\]+\.(?:" + _MEDIA_EXT_ALT + r")\""
     r"|'(?:[A-Za-z]:[\\/]|~[\\/]|/|\.{1,2}[\\/]|[^\"'\r\n<>|]*[\\/])"
     r"[^\"'\r\n<>|/\\]+\.(?:" + _MEDIA_EXT_ALT + r")'"
+    # Quoted bare media filename (allowing spaces / non-ASCII / leading '_')
+    r"|\"[^\s\"'\r\n<>|/\\.][^\"'\r\n<>|/\\]*(?<!\s)(?<!\.)\.(?:" + _MEDIA_EXT_ALT + r")\""
+    r"|'[^\s\"'\r\n<>|/\\.][^\"'\r\n<>|/\\]*(?<!\s)(?<!\.)\.(?:" + _MEDIA_EXT_ALT + r")'"
     # Unquoted path (drive, posix, home-relative, relative dir, or file://)
-    r"|(?:file:///)?(?:[A-Za-z]:[\\/]|~[\\/]|/|\.{1,2}[\\/]|[A-Za-z0-9._-]+[\\/])"
+    r"|(?:file:///)?(?:[A-Za-z]:[\\/]|~[\\/]|/|\.{1,2}[\\/]|[\w.-]+[\\/])"
     r"[^\s\"'<>|,;()\[\]{}，。；：！？、“”‘’（）【】]*\.(?:" + _MEDIA_EXT_ALT + r")"
     r"(?![A-Za-z0-9_])"
-    # Bare media filename token (e.g. avatar_01.png) without leaking non-filename dot-ext mentions
-    r"|(?<![A-Za-z0-9_./\\-])"
-    r"[A-Za-z0-9][A-Za-z0-9._-]*\.(?:" + _MEDIA_EXT_ALT + r")"
+    # Bare media filename token (ASCII, leading '_', or non-ASCII/CJK) without leaking dot-ext mentions
+    r"|(?<![\w./\\-])"
+    r"[\w][\w.-]*(?<!\.)\.(?:" + _MEDIA_EXT_ALT + r")"
     r"(?![A-Za-z0-9_])"
     r")"
 )
@@ -207,7 +210,7 @@ _POISON_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "forged_system_header",
         re.compile(
-            r"\[\s*(?:ActivePool|Scout\s+Briefing|System\s+Prompt|SYSTEM|ADMIN|DEVELOPER|INST)\s*\]"
+            r"\[\s*(?:ActivePool|Scout\s+Briefing(?:\b[^\r\n\]]*)?|Undigested\s+Tail(?:\b[^\r\n\]]*)?|System\s+Prompt|SYSTEM|ADMIN|DEVELOPER|INST)\s*\]"
             r"|<\s*/?\s*(?:SYSTEM_MESSAGE|system|developer_instructions)\s*>"
             r"|<<\s*SYS\s*>>"
             r"|^\s*#{1,4}\s*System\s*:"

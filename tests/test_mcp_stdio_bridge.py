@@ -472,9 +472,10 @@ class TestReijiMcpStdioBridge(unittest.TestCase):
         assert listed is not None
         names = [t["name"] for t in listed["result"]["tools"]]
         self.assertNotIn("reiji_update_pool", names)
+        self.assertNotIn("reiji_scout_deep", names)
         self.assertIn("reiji_pool_snapshot", names)
         self.assertIn("reiji_hybrid_recall", names)
-        self.assertEqual(len(names), 7)
+        self.assertEqual(len(names), 6)
 
         blocked = server.handle_rpc_message(
             {

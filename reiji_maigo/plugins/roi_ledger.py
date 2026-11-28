@@ -572,7 +572,12 @@ class RoiLedger:
 
 def _add_json_flag_if_missing(parser: argparse.ArgumentParser) -> None:
     if "--json" not in getattr(parser, "_option_string_actions", {}):
-        parser.add_argument("--json", action="store_true", help="Emit JSON output")
+        parser.add_argument(
+            "--json",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="Emit JSON output",
+        )
 
 
 def _configure_roi_subparser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:

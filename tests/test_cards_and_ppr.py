@@ -305,6 +305,69 @@ class TestCardStoreAndThreeLevelRecall(unittest.TestCase):
         self.assertEqual(len(self.store.list_pending_backfills()), 1)
         self.assertNotEqual(t4, t5)  # keep all turns referenced cleanly
 
+    def test_recall_level1_over_1000_active_cards_avoids_sql_var_limit(self) -> None:
+        seed = self.store.create_card(
+            domain="proj",
+            card_type="fact",
+            title="Bulk seed card",
+            state={"role": "seed"},
+            tags=["bulk-seed"],
+            spans=[SourceSpan("ep_bulk", 1, 1)],
+        )
+        linked = self.store.create_card(
+            domain="proj",
+            card_type="fact",
+            title="Bulk linked neighbor",
+            state={"role": "linked"},
+            tags=["bulk-linked"],
+            spans=[SourceSpan("ep_bulk", 2, 2)],
+        )
+        revoked_neighbor = self.store.create_card(
+            domain="proj",
+            card_type="fact",
+            title="Bulk revoked neighbor",
+            state={"role": "revoked"},
+            tags=["bulk-revoked"],
+            spans=[SourceSpan("ep_bulk", 3, 3)],
+        )
+        other_domain = self.store.create_card(
+            domain="infra",
+            card_type="fact",
+            title="Cross-domain active neighbor",
+            state={"role": "cross-domain"},
+            tags=["bulk-infra"],
+            spans=[SourceSpan("ep_bulk", 4, 4)],
+        )
+        self.store.link_cards(seed.card_id, linked.card_id, relation="depends_on", weight=2.0)
+        self.store.link_cards(seed.card_id, revoked_neighbor.card_id, relation="obsolete", weight=3.0)
+        self.store.link_cards(seed.card_id, other_domain.card_id, relation="uses", weight=1.5)
+        self.store.revoke_card(revoked_neighbor.card_id)
+
+        # Create >1,050 additional active cards (each with a distinct tag to avoid dense tag cliques).
+        for idx in range(1050):
+            self.store.create_card(
+                domain="proj",
+                card_type="note",
+                title=f"Noise card {idx}",
+                state={"idx": idx},
+                tags=[f"bulk-noise-{idx}"],
+                spans=[SourceSpan("ep_bulk", idx + 10, idx + 10)],
+            )
+
+        recalled_proj = self.store.recall_level1("proj", ["bulk-seed"], min_tag_hits=1, top_k=5)
+        proj_ids = [c.card_id for c in recalled_proj]
+        self.assertEqual(proj_ids[0], seed.card_id)
+        self.assertIn(linked.card_id, proj_ids)
+        self.assertNotIn(revoked_neighbor.card_id, proj_ids)
+        self.assertNotIn(other_domain.card_id, proj_ids)
+
+        recalled_all = self.store.recall_level1(None, ["bulk-seed"], min_tag_hits=1, top_k=5)
+        all_ids = [c.card_id for c in recalled_all]
+        self.assertEqual(all_ids[0], seed.card_id)
+        self.assertIn(linked.card_id, all_ids)
+        self.assertIn(other_domain.card_id, all_ids)
+        self.assertNotIn(revoked_neighbor.card_id, all_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

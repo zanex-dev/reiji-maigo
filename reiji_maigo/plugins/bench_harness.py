@@ -1378,7 +1378,7 @@ def _approve_pending_reviews(
         engine.approval_gate.approve_review(
             review_id,
             engine.cards,
-            approver="bench_user",
+            approver="human_admin",
             now_iso=now_iso,
         )
         approved += 1

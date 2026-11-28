@@ -870,6 +870,19 @@ class ArchivistAgent:
                     if rel not in related_ids:
                         related_ids.append(rel)
 
+        from collections.abc import Mapping as _Mapping
+
+        def _is_l1_blocked_or_pending(result: object) -> bool:
+            if result is False:
+                return True
+            if isinstance(result, _Mapping):
+                if result.get("allowed") is False or result.get("approved") is False:
+                    return True
+                status_val = str(result.get("status") or "").strip().lower()
+                if status_val in {"pending_approval", "denied", "rejected", "blocked"}:
+                    return True
+            return False
+
         # Execute bitemporal supersedes
         for old_id in supersede_ids:
             if old_id == new_card.card_id or old_id in superseded_seen:
@@ -877,7 +890,9 @@ class ArchivistAgent:
             existing = self._caps.get_card(old_id)
             if existing is None or existing.lifecycle_status != "active":
                 continue
-            self._caps.supersede_card(old_id, new_card, now_iso=ts)
+            supersede_res = self._caps.supersede_card(old_id, new_card, now_iso=ts)
+            if _is_l1_blocked_or_pending(supersede_res):
+                continue
             superseded_seen.add(old_id)
             superseded_cards.append(old_id)
 
@@ -892,7 +907,8 @@ class ArchivistAgent:
             existing = self._caps.get_card(old_id)
             if existing is None or existing.lifecycle_status != "active":
                 continue
-            if self._caps.revoke_card(old_id, now_iso=ts):
+            revoke_res = self._caps.revoke_card(old_id, now_iso=ts)
+            if revoke_res and not _is_l1_blocked_or_pending(revoke_res):
                 revoked_seen.add(old_id)
                 revoked_cards.append(old_id)
 

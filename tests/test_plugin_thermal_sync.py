@@ -468,6 +468,57 @@ class ThermalSyncManagerAndPluginTests(unittest.TestCase):
         for forbidden in ("app" + "data", "acerola" + "_orion", "c:\\" + "users\\"):
             self.assertNotIn(forbidden, src)
 
+    def test_save_cursors_concurrent_threads_no_collision_or_tmp_residue(self) -> None:
+        import threading
+
+        store_path = self.root / "concurrent_cursors.json"
+        mgr = ThermalSyncManager(self.engine, cursor_store_path=store_path)
+        errors: list[BaseException] = []
+
+        def _worker(idx: int) -> None:
+            try:
+                for step in range(15):
+                    mgr._cursors[f"k-{idx}"] = type(
+                        "_StubCursor",
+                        (),
+                        {"to_dict": lambda self, i=idx, s=step: {"worker": i, "step": s}},
+                    )()
+                    mgr._save_cursors()
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        self.assertTrue(store_path.exists())
+        parsed = json.loads(store_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(parsed, dict)
+        self.assertGreaterEqual(len(parsed), 1)
+        leftover_tmps = list(self.root.glob("*.tmp"))
+        self.assertEqual(leftover_tmps, [])
+
+    def test_save_cursors_cleans_unique_tmp_when_replace_fails(self) -> None:
+        store_path = self.root / "fail_cursors.json"
+        mgr = ThermalSyncManager(self.engine, cursor_store_path=store_path)
+        seen_src: list[Path] = []
+
+        def _failing_replace(src: Path, dst: Path) -> None:
+            seen_src.append(Path(src))
+            raise OSError("simulated replace failure")
+
+        with mock.patch("reiji_maigo.plugins.thermal_sync.os.replace", side_effect=_failing_replace):
+            mgr._save_cursors()
+
+        self.assertEqual(len(seen_src), 1)
+        self.assertNotEqual(seen_src[0].name, store_path.with_suffix(".tmp").name)
+        self.assertTrue(seen_src[0].name.startswith(f"{store_path.name}."))
+        self.assertTrue(seen_src[0].name.endswith(".tmp"))
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

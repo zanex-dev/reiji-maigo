@@ -17,7 +17,10 @@ from enum import Enum
 import hashlib
 import hmac
 import json
+import os
+from pathlib import Path
 import sqlite3
+import tempfile
 from typing import Any
 from uuid import uuid4
 
@@ -109,6 +112,118 @@ def _compute_entry_hash(
     return digest, "sha256"
 
 
+def _compute_anchor_mac(
+    *,
+    head_seq: int,
+    head_hash: str,
+    signing_key: bytes | None,
+) -> str:
+    payload = json.dumps(
+        {
+            "domain": "audit_chain_anchor:v1",
+            "head_seq": int(head_seq),
+            "head_hash": str(head_hash),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    if signing_key is not None:
+        return hmac.new(signing_key, payload, hashlib.sha256).hexdigest()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _resolve_db_file_path(conn: sqlite3.Connection) -> Path | None:
+    rows = conn.execute("PRAGMA database_list").fetchall()
+    for row in rows:
+        name = row["name"] if isinstance(row, sqlite3.Row) else row[1]
+        file_path = row["file"] if isinstance(row, sqlite3.Row) else row[2]
+        if name == "main":
+            text = str(file_path or "").strip()
+            if not text or text == ":memory:" or text.startswith("file:"):
+                return None
+            return Path(text)
+    return None
+
+
+def _sidecar_path_for_db_file(db_file: Path) -> Path:
+    return Path(f"{db_file}.audit_anchor")
+
+
+def _write_sidecar_anchor(
+    sidecar_path: Path,
+    *,
+    head_seq: int,
+    head_hash: str,
+    mac: str,
+) -> None:
+    payload = json.dumps(
+        {
+            "head_seq": int(head_seq),
+            "head_hash": str(head_hash),
+            "mac": str(mac),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    parent = sidecar_path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{sidecar_path.name}.",
+        suffix=".tmp",
+        dir=str(parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, sidecar_path)
+        try:
+            os.chmod(sidecar_path, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _read_sidecar_anchor(sidecar_path: Path) -> tuple[bool, dict[str, Any] | None, str]:
+    if not sidecar_path.exists():
+        return False, None, "missing"
+    try:
+        raw = sidecar_path.read_text(encoding="utf-8")
+        parsed = json.loads(raw)
+    except Exception as exc:
+        return True, None, f"external audit anchor unreadable: {exc}"
+    if not isinstance(parsed, dict):
+        return True, None, "external audit anchor malformed: root must be object"
+    head_seq = parsed.get("head_seq")
+    head_hash = parsed.get("head_hash")
+    mac = parsed.get("mac")
+    if (
+        isinstance(head_seq, bool)
+        or not isinstance(head_seq, int)
+        or head_seq < 0
+        or not isinstance(head_hash, str)
+        or not isinstance(mac, str)
+        or not mac
+    ):
+        return True, None, "external audit anchor malformed: invalid fields"
+    return True, {"head_seq": head_seq, "head_hash": head_hash, "mac": mac}, "ok"
+
+
 def ensure_security_tables(db: ReijiDatabase) -> None:
     """Idempotently create security tables: audit_chain, mutation_reviews, card_seals."""
     if not isinstance(db, ReijiDatabase):
@@ -182,6 +297,17 @@ def ensure_security_tables(db: ReijiDatabase) -> None:
             """
         )
 
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audit_chain_anchor (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                head_seq INTEGER NOT NULL,
+                head_hash TEXT NOT NULL,
+                mac TEXT NOT NULL
+            )
+            """
+        )
+
 
 class AuditChainLedger:
     """Hash-chained SQLite audit ledger detecting row tampering and deletions."""
@@ -197,7 +323,84 @@ class AuditChainLedger:
             self._signing_key = None
 
         self._db = db
+        with db.read_connection() as conn:
+            anchor_table_existed = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_chain_anchor'"
+                ).fetchone()
+                is not None
+            )
         ensure_security_tables(db)
+        if not anchor_table_existed:
+            self._migrate_legacy_anchor()
+
+    def _migrate_legacy_anchor(self) -> None:
+        """One-time anchor bootstrap for legacy databases created without audit_chain_anchor."""
+        with self._db.transaction() as conn:
+            existing_anchor = conn.execute(
+                "SELECT head_seq, head_hash, mac FROM audit_chain_anchor WHERE id = 1"
+            ).fetchone()
+            if existing_anchor is not None:
+                return
+
+            rows = conn.execute(
+                """
+                SELECT seq, ts, actor, action, target_id, tier,
+                       detail_json, prev_hash, entry_hash, sig_mode
+                FROM audit_chain
+                ORDER BY seq ASC
+                """
+            ).fetchall()
+            if not rows:
+                return
+
+            check_res, last_seq, last_hash = self._verify_rows(rows)
+            if check_res is not None:
+                return
+
+            db_file = _resolve_db_file_path(conn)
+            sidecar_path = (
+                _sidecar_path_for_db_file(db_file)
+                if (self._signing_key is not None and db_file is not None)
+                else None
+            )
+            if sidecar_path is not None:
+                exists, sc_data, _ = _read_sidecar_anchor(sidecar_path)
+                if exists:
+                    # Refuse to overwrite or re-sign against an existing external anchor.
+                    if sc_data is None:
+                        return
+                    sc_mac = _compute_anchor_mac(
+                        head_seq=sc_data["head_seq"],
+                        head_hash=sc_data["head_hash"],
+                        signing_key=self._signing_key,
+                    )
+                    if (
+                        not hmac.compare_digest(sc_data["mac"], sc_mac)
+                        or sc_data["head_seq"] != last_seq
+                        or not hmac.compare_digest(sc_data["head_hash"], last_hash)
+                    ):
+                        return
+
+            anchor_mac = _compute_anchor_mac(
+                head_seq=last_seq,
+                head_hash=last_hash,
+                signing_key=self._signing_key,
+            )
+            conn.execute(
+                """
+                INSERT INTO audit_chain_anchor (id, head_seq, head_hash, mac)
+                VALUES (1, ?, ?, ?)
+                """,
+                (last_seq, last_hash, anchor_mac),
+            )
+            if sidecar_path is not None and not sidecar_path.exists():
+                _write_sidecar_anchor(
+                    sidecar_path,
+                    head_seq=last_seq,
+                    head_hash=last_hash,
+                    mac=anchor_mac,
+                )
 
     def append(
         self,
@@ -288,6 +491,29 @@ class AuditChainLedger:
             ),
         )
 
+        anchor_mac = _compute_anchor_mac(
+            head_seq=next_seq,
+            head_hash=entry_hash,
+            signing_key=self._signing_key,
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO audit_chain_anchor (id, head_seq, head_hash, mac)
+            VALUES (1, ?, ?, ?)
+            """,
+            (next_seq, entry_hash, anchor_mac),
+        )
+
+        if self._signing_key is not None:
+            db_file = _resolve_db_file_path(conn)
+            if db_file is not None:
+                _write_sidecar_anchor(
+                    _sidecar_path_for_db_file(db_file),
+                    head_seq=next_seq,
+                    head_hash=entry_hash,
+                    mac=anchor_mac,
+                )
+
         return {
             "seq": next_seq,
             "ts": ts,
@@ -301,21 +527,9 @@ class AuditChainLedger:
             "sig_mode": sig_mode,
         }
 
-    def verify_chain(self) -> dict[str, Any]:
-        """Verify continuity and cryptographic integrity across all ``audit_chain`` rows."""
-        with self._db.read_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT seq, ts, actor, action, target_id, tier,
-                       detail_json, prev_hash, entry_hash, sig_mode
-                FROM audit_chain
-                ORDER BY seq ASC
-                """
-            ).fetchall()
-
-        if not rows:
-            return {"ok": True, "checked": 0, "broken_seq": None, "reason": "empty chain"}
-
+    def _verify_rows(
+        self, rows: list[sqlite3.Row]
+    ) -> tuple[dict[str, Any] | None, int, str]:
         expected_seq = 1
         expected_prev = GENESIS_PREV_HASH
         expected_mode = "hmac-sha256" if self._signing_key is not None else "sha256"
@@ -324,33 +538,45 @@ class AuditChainLedger:
         for row in rows:
             actual_seq = int(row["seq"])
             if actual_seq != expected_seq:
-                return {
-                    "ok": False,
-                    "checked": checked,
-                    "broken_seq": expected_seq,
-                    "reason": f"sequence gap: expected seq {expected_seq}, found seq {actual_seq}",
-                }
+                return (
+                    {
+                        "ok": False,
+                        "checked": checked,
+                        "broken_seq": expected_seq,
+                        "reason": f"sequence gap: expected seq {expected_seq}, found seq {actual_seq}",
+                    },
+                    checked,
+                    expected_prev,
+                )
 
             actual_prev = str(row["prev_hash"])
             if not hmac.compare_digest(actual_prev, expected_prev):
-                return {
-                    "ok": False,
-                    "checked": checked,
-                    "broken_seq": actual_seq,
-                    "reason": f"prev_hash mismatch at seq {actual_seq}",
-                }
+                return (
+                    {
+                        "ok": False,
+                        "checked": checked,
+                        "broken_seq": actual_seq,
+                        "reason": f"prev_hash mismatch at seq {actual_seq}",
+                    },
+                    checked,
+                    expected_prev,
+                )
 
             actual_mode = str(row["sig_mode"])
             if actual_mode != expected_mode:
-                return {
-                    "ok": False,
-                    "checked": checked,
-                    "broken_seq": actual_seq,
-                    "reason": (
-                        f"sig_mode mismatch at seq {actual_seq}: "
-                        f"expected {expected_mode}, found {actual_mode}"
-                    ),
-                }
+                return (
+                    {
+                        "ok": False,
+                        "checked": checked,
+                        "broken_seq": actual_seq,
+                        "reason": (
+                            f"sig_mode mismatch at seq {actual_seq}: "
+                            f"expected {expected_mode}, found {actual_mode}"
+                        ),
+                    },
+                    checked,
+                    expected_prev,
+                )
 
             recomputed_hash, _ = _compute_entry_hash(
                 seq=actual_seq,
@@ -365,16 +591,187 @@ class AuditChainLedger:
             )
             actual_hash = str(row["entry_hash"])
             if not hmac.compare_digest(actual_hash, recomputed_hash):
-                return {
-                    "ok": False,
-                    "checked": checked,
-                    "broken_seq": actual_seq,
-                    "reason": f"entry_hash mismatch at seq {actual_seq}",
-                }
+                return (
+                    {
+                        "ok": False,
+                        "checked": checked,
+                        "broken_seq": actual_seq,
+                        "reason": f"entry_hash mismatch at seq {actual_seq}",
+                    },
+                    checked,
+                    expected_prev,
+                )
 
             checked += 1
             expected_prev = actual_hash
             expected_seq += 1
+
+        return None, checked, expected_prev
+
+    def verify_chain(self) -> dict[str, Any]:
+        """Verify continuity and cryptographic integrity across all ``audit_chain`` rows."""
+        with self._db.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT seq, ts, actor, action, target_id, tier,
+                       detail_json, prev_hash, entry_hash, sig_mode
+                FROM audit_chain
+                ORDER BY seq ASC
+                """
+            ).fetchall()
+            anchor_row = conn.execute(
+                "SELECT head_seq, head_hash, mac FROM audit_chain_anchor WHERE id = 1"
+            ).fetchone()
+            db_file = _resolve_db_file_path(conn)
+
+        sidecar_path = (
+            _sidecar_path_for_db_file(db_file)
+            if (self._signing_key is not None and db_file is not None)
+            else None
+        )
+
+        if not rows:
+            if anchor_row is not None:
+                anchor_seq = int(anchor_row["head_seq"])
+                anchor_hash = str(anchor_row["head_hash"])
+                anchor_mac = str(anchor_row["mac"])
+                expected_mac = _compute_anchor_mac(
+                    head_seq=anchor_seq,
+                    head_hash=anchor_hash,
+                    signing_key=self._signing_key,
+                )
+                if not hmac.compare_digest(anchor_mac, expected_mac):
+                    return {
+                        "ok": False,
+                        "checked": 0,
+                        "broken_seq": 1,
+                        "reason": "audit_chain_anchor mac mismatch on empty chain",
+                    }
+                if anchor_seq > 0:
+                    return {
+                        "ok": False,
+                        "checked": 0,
+                        "broken_seq": 1,
+                        "reason": f"audit_chain truncated: empty chain but anchor expects seq {anchor_seq}",
+                    }
+
+            if sidecar_path is not None:
+                exists, sc_data, sc_err = _read_sidecar_anchor(sidecar_path)
+                if exists:
+                    if sc_data is None:
+                        return {
+                            "ok": False,
+                            "checked": 0,
+                            "broken_seq": 1,
+                            "reason": sc_err,
+                        }
+                    expected_sc_mac = _compute_anchor_mac(
+                        head_seq=sc_data["head_seq"],
+                        head_hash=sc_data["head_hash"],
+                        signing_key=self._signing_key,
+                    )
+                    if not hmac.compare_digest(sc_data["mac"], expected_sc_mac):
+                        return {
+                            "ok": False,
+                            "checked": 0,
+                            "broken_seq": 1,
+                            "reason": "external audit anchor mac mismatch on empty chain",
+                        }
+                    if sc_data["head_seq"] > 0:
+                        return {
+                            "ok": False,
+                            "checked": 0,
+                            "broken_seq": 1,
+                            "reason": (
+                                "audit_chain truncated: empty chain but external anchor "
+                                f"expects seq {sc_data['head_seq']}"
+                            ),
+                        }
+
+            return {"ok": True, "checked": 0, "broken_seq": None, "reason": "empty chain"}
+
+        row_error, checked, last_hash = self._verify_rows(rows)
+        if row_error is not None:
+            return row_error
+
+        last_seq = checked
+
+        if anchor_row is None:
+            return {
+                "ok": False,
+                "checked": checked,
+                "broken_seq": last_seq,
+                "reason": "audit_chain_anchor missing for non-empty chain",
+            }
+
+        anchor_seq = int(anchor_row["head_seq"])
+        anchor_hash = str(anchor_row["head_hash"])
+        anchor_mac = str(anchor_row["mac"])
+        expected_mac = _compute_anchor_mac(
+            head_seq=anchor_seq,
+            head_hash=anchor_hash,
+            signing_key=self._signing_key,
+        )
+        if not hmac.compare_digest(anchor_mac, expected_mac):
+            return {
+                "ok": False,
+                "checked": checked,
+                "broken_seq": last_seq,
+                "reason": "audit_chain_anchor mac mismatch",
+            }
+        if anchor_seq != last_seq or not hmac.compare_digest(anchor_hash, last_hash):
+            broken = last_seq + 1 if anchor_seq > last_seq else last_seq
+            return {
+                "ok": False,
+                "checked": checked,
+                "broken_seq": broken,
+                "reason": (
+                    f"audit_chain_anchor mismatch: chain head seq {last_seq}, "
+                    f"anchor expects seq {anchor_seq}"
+                ),
+            }
+
+        if sidecar_path is not None:
+            exists, sc_data, sc_err = _read_sidecar_anchor(sidecar_path)
+            if not exists:
+                return {
+                    "ok": False,
+                    "checked": checked,
+                    "broken_seq": last_seq,
+                    "reason": "external audit anchor missing",
+                }
+            if sc_data is None:
+                return {
+                    "ok": False,
+                    "checked": checked,
+                    "broken_seq": last_seq,
+                    "reason": sc_err,
+                }
+            expected_sc_mac = _compute_anchor_mac(
+                head_seq=sc_data["head_seq"],
+                head_hash=sc_data["head_hash"],
+                signing_key=self._signing_key,
+            )
+            if not hmac.compare_digest(sc_data["mac"], expected_sc_mac):
+                return {
+                    "ok": False,
+                    "checked": checked,
+                    "broken_seq": last_seq,
+                    "reason": "external audit anchor mac mismatch",
+                }
+            if sc_data["head_seq"] != last_seq or not hmac.compare_digest(
+                sc_data["head_hash"], last_hash
+            ):
+                broken = last_seq + 1 if sc_data["head_seq"] > last_seq else last_seq
+                return {
+                    "ok": False,
+                    "checked": checked,
+                    "broken_seq": broken,
+                    "reason": (
+                        f"external audit anchor mismatch: chain head seq {last_seq}, "
+                        f"external anchor expects seq {sc_data['head_seq']}"
+                    ),
+                }
 
         return {"ok": True, "checked": checked, "broken_seq": None, "reason": "ok"}
 
@@ -422,7 +819,7 @@ class MutationApprovalGate:
         *,
         ledger: AuditChainLedger | None = None,
         signing_key: bytes | None = None,
-        admin_actors: Iterable[str] = ("human_admin",),
+        admin_actors: Iterable[str] = ("human_admin", "panel_admin", "cli_admin"),
     ) -> None:
         if not isinstance(db, ReijiDatabase):
             raise TypeError("db must be a ReijiDatabase instance")
@@ -658,6 +1055,10 @@ class MutationApprovalGate:
             raise ValueError("approver must be a non-empty string")
 
         approver_clean = approver.strip()
+        if approver_clean not in self._admin_actors:
+            raise PermissionError(
+                f"Approver {approver_clean!r} is not authorized to approve L1 reviews"
+            )
         ts = _utc_now_iso() if now_iso is None else str(now_iso)
 
         # Phase 1: Atomically claim pending review to prevent double execution.
@@ -689,19 +1090,20 @@ class MutationApprovalGate:
             requester = str(row["actor"])
             replacement_json = row["replacement_card_json"]
 
+        # Phase 2: Parse replacement payload and execute card mutation; restore pending status on failure.
         replacement_card: MemoryCard | None = None
-        if op_kind == "supersede":
-            if not replacement_json:
-                self._restore_pending_review(review_id)
-                raise ValueError(f"Review {review_id!r} missing replacement_card_json")
-            replacement_card = MemoryCard.from_dict(json.loads(str(replacement_json)))
-
-        # Phase 2: Execute card mutation; restore pending status on failure.
         result_card: MemoryCard | None = None
         revoked = False
         try:
             if op_kind == "supersede":
-                assert replacement_card is not None
+                if not replacement_json:
+                    raise ValueError(f"Review {review_id!r} missing replacement_card_json")
+                parsed_replacement = json.loads(str(replacement_json))
+                if not isinstance(parsed_replacement, Mapping):
+                    raise ValueError(
+                        f"Review {review_id!r} replacement_card_json must decode to an object"
+                    )
+                replacement_card = MemoryCard.from_dict(parsed_replacement)
                 result_card = cards.supersede_card(
                     target_card_id,
                     replacement_card,
@@ -773,6 +1175,10 @@ class MutationApprovalGate:
             raise ValueError("reviewer must be a non-empty string")
 
         reviewer_clean = reviewer.strip()
+        if reviewer_clean not in self._admin_actors:
+            raise PermissionError(
+                f"Reviewer {reviewer_clean!r} is not authorized to reject L1 reviews"
+            )
         reason_clean = str(reason or "").strip()
         ts = _utc_now_iso() if now_iso is None else str(now_iso)
 

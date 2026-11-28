@@ -175,8 +175,15 @@ class ReijiDatabase:
             check_same_thread=False,
             uri=self._db_path.startswith("file:"),
         )
-        self._conn.row_factory = sqlite3.Row
-        self._configure_and_init()
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._configure_and_init()
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
 
     def _configure_and_init(self) -> None:
         with self._lock:
@@ -276,23 +283,6 @@ class ReijiDatabase:
             return []
 
         with self.read_connection() as conn:
-            before_rows: list[sqlite3.Row] = []
-            if pad > 0:
-                before_rows = list(
-                    reversed(
-                        conn.execute(
-                            """
-                            SELECT turn_id, episode_id, role, content, created_at
-                            FROM raw_turns
-                            WHERE episode_id = ? AND turn_id < ?
-                            ORDER BY turn_id DESC
-                            LIMIT ?
-                            """,
-                            (span.episode_id, span.turn_start, min(pad, cap)),
-                        ).fetchall()
-                    )
-                )
-
             core_rows = conn.execute(
                 """
                 SELECT turn_id, episode_id, role, content, created_at
@@ -304,8 +294,25 @@ class ReijiDatabase:
                 (span.episode_id, span.turn_start, span.turn_end, cap),
             ).fetchall()
 
+            rem = max(0, cap - len(core_rows))
+            before_rows: list[sqlite3.Row] = []
             after_rows: list[sqlite3.Row] = []
-            if pad > 0:
+            if pad > 0 and rem > 0:
+                fetch_pad = min(pad, rem)
+                before_rows = list(
+                    reversed(
+                        conn.execute(
+                            """
+                            SELECT turn_id, episode_id, role, content, created_at
+                            FROM raw_turns
+                            WHERE episode_id = ? AND turn_id < ?
+                            ORDER BY turn_id DESC
+                            LIMIT ?
+                            """,
+                            (span.episode_id, span.turn_start, fetch_pad),
+                        ).fetchall()
+                    )
+                )
                 after_rows = conn.execute(
                     """
                     SELECT turn_id, episode_id, role, content, created_at
@@ -314,10 +321,25 @@ class ReijiDatabase:
                     ORDER BY turn_id ASC
                     LIMIT ?
                     """,
-                    (span.episode_id, span.turn_end, min(pad, cap)),
+                    (span.episode_id, span.turn_end, fetch_pad),
                 ).fetchall()
 
-        combined = (before_rows + list(core_rows) + list(after_rows))[:cap]
+                if len(before_rows) + len(after_rows) > rem:
+                    before_target = rem // 2
+                    after_target = rem - before_target
+                    if len(before_rows) < before_target:
+                        before_take = len(before_rows)
+                        after_take = min(len(after_rows), rem - before_take)
+                    elif len(after_rows) < after_target:
+                        after_take = len(after_rows)
+                        before_take = min(len(before_rows), rem - after_take)
+                    else:
+                        before_take = before_target
+                        after_take = after_target
+                    before_rows = before_rows[-before_take:] if before_take > 0 else []
+                    after_rows = after_rows[:after_take]
+
+        combined = before_rows + list(core_rows) + list(after_rows)
         return [_row_to_turn_dict(row) for row in combined]
 
     def search_turns_fts(

@@ -767,6 +767,192 @@ class TestShinobuSwarmBridge(unittest.TestCase):
                 finally:
                     plugin.close()
 
+    def test_done_text_fallback_and_nested_fact_upserted(self) -> None:
+        runner = _make_tri_worker_runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = create_plugin(home=Path(tmp) / "reiji_home", runner=runner)
+            try:
+                bus = _FakeHookBus()
+                plugin.register_hooks(bus)
+
+                # Host done payload with user_message + text records both user and assistant turns
+                done_res = bus.emit(
+                    "done",
+                    {
+                        "episode_id": "ep1",
+                        "user_message": "hi",
+                        "text": "hello",
+                        "auto_digest": False,
+                    },
+                )
+                self.assertEqual(len(done_res), 1)
+                self.assertEqual(len(done_res[0]["turn_ids"]), 2)
+
+                # Explicit role == "user" does not duplicate text as assistant reply
+                done_user_only = bus.emit(
+                    "done",
+                    {
+                        "episode_id": "ep_user_only",
+                        "user_message": "ping",
+                        "role": "user",
+                        "text": "ping",
+                        "auto_digest": False,
+                    },
+                )
+                self.assertEqual(len(done_user_only[0]["turn_ids"]), 1)
+
+                # Nested fact payload with empty episode_id falls back to "shinobu:facts"
+                fact_res = bus.emit(
+                    "fact_upserted",
+                    {"fact": {"key": "donut", "value": "pon"}, "episode_id": ""},
+                )
+                self.assertEqual(len(fact_res), 1)
+                self.assertIsInstance(fact_res[0], int)
+
+                # Nested fact payload with source_episode falls back to source_episode
+                fact_src_res = bus.emit(
+                    "fact_upserted",
+                    {
+                        "fact": {
+                            "key": "tea",
+                            "value": "oolong",
+                            "source_episode": "ep_fact_src",
+                        },
+                        "episode_id": "",
+                    },
+                )
+                self.assertEqual(len(fact_src_res), 1)
+                self.assertIsInstance(fact_src_res[0], int)
+
+                snapshot = plugin.get_engine().pool_snapshot(include_undigested=True)
+                self.assertIn("hi", snapshot)
+                self.assertIn("hello", snapshot)
+                self.assertIn("donut: pon", snapshot)
+                self.assertIn("shinobu:facts", snapshot)
+                self.assertIn("tea: oolong", snapshot)
+                self.assertIn("ep_fact_src", snapshot)
+            finally:
+                plugin.close()
+
+    def test_register_hooks_lazy_isolated_kernel_and_close_timeout(self) -> None:
+        import inspect
+        import os
+        from types import SimpleNamespace
+        from unittest import mock
+
+        runner = _make_tri_worker_runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_user_home = Path(tmp) / "fake_user_home"
+            fake_user_home.mkdir(parents=True, exist_ok=True)
+            isolated_home = Path(tmp) / "isolated_shinobu"
+            isolated_home.mkdir(parents=True, exist_ok=True)
+            with (
+                mock.patch.dict(os.environ, {"REIJI_MAIGO_HOME": ""}, clear=False),
+                mock.patch.object(Path, "home", return_value=fake_user_home),
+            ):
+                plugin = create_plugin(runner=runner)
+                try:
+                    self.assertEqual(
+                        inspect.signature(plugin.close).parameters["timeout"].default,
+                        20.0,
+                    )
+                    bus = _FakeHookBus()
+                    plugin.register_hooks(bus)
+
+                    # register_hooks must not eagerly initialize engine/coordinator or touch global DB
+                    self.assertIsNone(plugin._engine)
+                    self.assertIsNone(plugin._coordinator)
+                    self.assertFalse((fake_user_home / ".reiji_maigo").exists())
+
+                    # Bind isolated kernel after register_hooks and verify lazy init stays isolated
+                    bus.kernel = SimpleNamespace(home=isolated_home)
+                    fact_res = bus.emit(
+                        "fact_upserted",
+                        {"fact": {"key": "donut", "value": "pon"}, "episode_id": ""},
+                    )
+                    self.assertEqual(len(fact_res), 1)
+                    self.assertIsInstance(fact_res[0], int)
+
+                    expected_root = isolated_home / "reiji_maigo"
+                    self.assertTrue(expected_root.exists())
+                    self.assertTrue(
+                        any(expected_root.rglob("*.db"))
+                        or any(expected_root.rglob("*.sqlite*"))
+                    )
+                    self.assertFalse((fake_user_home / ".reiji_maigo").exists())
+                finally:
+                    plugin.close(timeout=2.0)
+
+    def test_shinobu_bridge_thread_safe_lazy_init_and_no_resurrection_after_close(self) -> None:
+        import threading
+
+        runner = _make_tri_worker_runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = create_plugin(home=Path(tmp) / "reiji_home", runner=runner)
+            bus = _FakeHookBus()
+            plugin.register_hooks(bus)
+
+            num_threads = 8
+            barrier = threading.Barrier(num_threads)
+            engines: list[Any] = []
+            coords: list[Any] = []
+            errors: list[BaseException] = []
+            res_lock = threading.Lock()
+
+            def _worker() -> None:
+                try:
+                    barrier.wait(timeout=3.0)
+                    eng = plugin.get_engine()
+                    coord = plugin.get_coordinator()
+                    with res_lock:
+                        engines.append(eng)
+                        coords.append(coord)
+                except BaseException as exc:  # pragma: no cover - surfaced by assertion
+                    with res_lock:
+                        errors.append(exc)
+
+            threads = [threading.Thread(target=_worker) for _ in range(num_threads)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(engines), num_threads)
+            self.assertEqual(len(coords), num_threads)
+            self.assertEqual(len({id(e) for e in engines}), 1)
+            self.assertEqual(len({id(c) for c in coords}), 1)
+
+            plugin.close(timeout=2.0)
+            self.assertTrue(plugin._closed)
+            self.assertIsNone(plugin._engine)
+            self.assertIsNone(plugin._coordinator)
+
+            with self.assertRaises(RuntimeError):
+                plugin.get_engine()
+            with self.assertRaises(RuntimeError):
+                plugin.get_coordinator()
+
+            # Hooks fired after close raise RuntimeError (isolated by host HookBus) or no-op,
+            # and must never resurrect engine/coordinator
+            for event_name, payload in (
+                ("done", {"episode_id": "ep_closed", "user_message": "hi", "assistant_message": "bye"}),
+                ("fact_upserted", {"key": "k", "value": "v"}),
+                ("episode_consolidated", {}),
+                ("episode_archived", {}),
+                ("memory_search", {"query": "anything", "limit": 3}),
+            ):
+                try:
+                    bus.emit(event_name, payload)
+                except RuntimeError as exc:
+                    self.assertIn("closed", str(exc).lower())
+            self.assertIsNone(plugin._engine)
+            self.assertIsNone(plugin._coordinator)
+
+            # Repeated close() is idempotent
+            plugin.close(timeout=2.0)
+            self.assertTrue(plugin._closed)
+
 
 if __name__ == "__main__":
     unittest.main()

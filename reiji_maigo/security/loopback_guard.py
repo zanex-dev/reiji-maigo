@@ -85,21 +85,54 @@ class ReplayGuard:
             return True
 
 
-def _get_header(headers: Mapping[str, str] | Any, name: str) -> str | None:
+def _get_header_values(headers: Mapping[str, str] | Any, name: str) -> list[str]:
     if headers is None:
-        return None
+        return []
+
+    target_lower = name.lower()
+    values: list[str] = []
+
+    for method_name in ("get_all", "getlist", "getall"):
+        multi_getter = getattr(headers, method_name, None)
+        if callable(multi_getter):
+            try:
+                raw_values = multi_getter(name)
+            except KeyError:
+                raw_values = None
+            if raw_values is not None:
+                if isinstance(raw_values, (list, tuple)):
+                    values = [str(v) for v in raw_values if v is not None]
+                else:
+                    values = [str(raw_values)]
+                if len(values) > 1:
+                    return values
+                break
+
+    items = getattr(headers, "items", None)
+    if callable(items):
+        matched = [
+            str(value)
+            for key, value in items()
+            if str(key).lower() == target_lower and value is not None
+        ]
+        if len(matched) > len(values):
+            return matched
+
+    if values:
+        return values
+
     getter = getattr(headers, "get", None)
     if callable(getter):
         direct = getter(name)
         if direct is not None:
-            return str(direct)
-        target_lower = name.lower()
-        items = getattr(headers, "items", None)
-        if callable(items):
-            for key, value in items():
-                if str(key).lower() == target_lower:
-                    return str(value)
-    return None
+            return [str(direct)]
+
+    return []
+
+
+def _get_header(headers: Mapping[str, str] | Any, name: str) -> str | None:
+    values = _get_header_values(headers, name)
+    return values[0] if values else None
 
 
 def is_allowed_host(host: str | None) -> bool:
@@ -159,25 +192,40 @@ def validate_loopback_request(
 
     Returns ``(ok, http_status, reason)``.
     """
-    host = _get_header(headers, "Host")
+    host_values = _get_header_values(headers, "Host")
+    if len(host_values) > 1:
+        return False, 403, "duplicate host header"
+    host = host_values[0] if host_values else None
     if not is_allowed_host(host):
         return False, 403, "forbidden host"
 
-    origin = _get_header(headers, "Origin")
+    origin_values = _get_header_values(headers, "Origin")
+    if len(origin_values) > 1:
+        return False, 403, "duplicate origin header"
+    origin = origin_values[0] if origin_values else None
     if not is_allowed_origin(origin):
         return False, 403, "forbidden origin"
 
-    sec_fetch_site = _get_header(headers, "Sec-Fetch-Site")
+    sec_fetch_values = _get_header_values(headers, "Sec-Fetch-Site")
+    if len(sec_fetch_values) > 1:
+        return False, 403, "duplicate sec-fetch-site header"
+    sec_fetch_site = sec_fetch_values[0] if sec_fetch_values else None
     if not is_allowed_sec_fetch_site(sec_fetch_site):
         return False, 403, "forbidden sec-fetch-site"
 
     if require_admin_token:
-        provided_token = _get_header(headers, ADMIN_TOKEN_HEADER)
+        token_values = _get_header_values(headers, ADMIN_TOKEN_HEADER)
+        if len(token_values) > 1:
+            return False, 403, "duplicate admin token header"
+        provided_token = token_values[0] if token_values else None
         if not verify_admin_token(provided_token, admin_token):
             return False, 401, "unauthorized admin token"
 
     if replay_guard is not None:
-        req_id = _get_header(headers, REQUEST_ID_HEADER)
+        req_id_values = _get_header_values(headers, REQUEST_ID_HEADER)
+        if len(req_id_values) > 1:
+            return False, 403, "duplicate request id header"
+        req_id = req_id_values[0] if req_id_values else None
         if req_id is None or not req_id.strip():
             if require_request_id:
                 return False, 400, "missing request id"

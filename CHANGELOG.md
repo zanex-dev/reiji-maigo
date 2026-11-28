@@ -6,6 +6,26 @@ All notable changes to **`reiji-maigo`** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-11-29 — Tri-System Cognitive Unification, Auto-Curate, Unicode v3 FTS & Adversarial Security Hardening
+
+Breaks down the runtime isolation wall between **`reiji-maigo`**, **`shinobu-core` (忍野忍)**, and **`rasen-fuukin` (螺旋风琴)** while preserving **zero hard cross-dependencies (`dependencies = []`)** and a **100% locked `L0` Prompt KV Cache**, alongside full-Unicode `v3` indexing and four-layer adversarial security hardening.
+
+### Tri-System Cognitive Spine Unification (`Shinobu × Reiji-Maigo × Rasen-Fuukin`)
+- **Zero-Coupling Companion Spine & Tail Memory Injection (`reiji_maigo/bridges/shinobu.py`)**:
+  - Defaults `ReijiShinobuPlugin` to global home (`~/.reiji_maigo`) in production `Shinobu` hosts so CLI, MCP, and companion runtimes share one unified bitemporal memory spine; cleanly supersedes legacy built-in memory tools, injects recalled working-memory context strictly at the message tail on `before_turn` (zero `L0` cache mutation), and dispatches `done` / `episode_consolidated` / `episode_archived` swarm hooks asynchronously without blocking chat latency.
+- **Throttled Cross-Process `auto_curate`, Auto-ROI Credit & Bare-Kernel Fallback (`swarm/coordinator.py`, `engine.py`, `cli.py`)**:
+  - Added cross-process file-locked, cooldown-throttled `SwarmCoordinator.auto_curate()` (`reiji swarm auto-curate`), automatic deduplicated `roi.window_saved` emission on active card recall hits, and graceful bare-kernel fallback for `hybrid_recall` when optional reranker plugins are disabled.
+  - Synchronized foresight lifecycle states bidirectionally with `rasen-fuukin` so revoked/superseded/expired cards never trigger stale prospective pins and enacted intentions write resolution evidence back automatically.
+
+### Adversarial Four-Layer Security, Concurrency & Schema `v3` Hardening
+- **External Anti-Truncation Audit Anchor & Admin-Gated `L1` Reviews (`security/audit_gate.py`, `security/vault.py`, `security/loopback_guard.py`)**:
+  - Added `audit_chain_anchor` plus an external `0600` `HMAC-SHA256` sidecar (`<db>.audit_anchor`, preserved across `import_safe_bundle`) so `verify_chain()` detects tail truncation or row deletion immediately; enforced `_admin_actors` authorization on `approve_review()` / `reject_review()` (`PermissionError` on unauthorized actors) with atomic `pending` rollback on malformed replacement JSON; blocked duplicate `Host` / `Origin` / `Sec-Fetch-Site` / auth / replay headers (`403`) on loopback HTTP and capped `Stdio MCP` frames at `16 MiB`.
+- **Ingress Sanitizer, Importer Origin Trust & Swarm State Integrity (`security/sanitizer.py`, `plugins/bootstrap_importer.py`, `swarm/*.py`)**:
+  - Extended `_MEDIA_PATH_RE` to cover CJK/non-ASCII/quoted paths and blocked forged `[Scout Briefing ...]` / `[Undigested Tail ...]` headers; hardened `bootstrap_importer` (`transcript` & `sqlite`) so `tool` / `function` / `external` / `system` roles never launder into `user_verified`; prevented `ArchivistAgent` from falsely reporting `L1`-held cards as superseded/revoked, barred `ScribeAgent` from mutating off-pool events, and hardened `ScoutAgent` domain/tag validation.
+- **Schema `v3` Full-Unicode Tokenizer, `CAS` Card Transitions & Balanced `read_span` (`storage/tokenizer.py`, `migrations.py`, `sqlite_engine.py`, `cards/card_store.py`, `plugins/thermal_sync.py`)**:
+  - Upgraded FTS tokenization to Schema `v3` (`CURRENT_SCHEMA_VERSION = 3`) with NFKD accent folding and full Unicode script coverage (Latin, Hangul, Kana, Cyrillic, and CJK bigrams); preserved `core_rows` first in `read_span()`, closed DB handles on constructor failures, added `AND lifecycle_status = 'active'` `CAS` guards to `revoke_card()` / `supersede_card()`, and protected `ThermalSyncManager` cursors with cross-process locks and newline-aligned offsets.
+- **Verification**: Expanded dual-mode (`REIJI_MAIGO_DISABLE_PLUGINS=1` bare kernel and `=0` full 7-plugin suite) and clean-room static verification to **`330/330` passing tests**.
+
 ## [0.2.1] - 2026-11-27 — Packaging & Entry-Points Patch
 
 ### Fixed

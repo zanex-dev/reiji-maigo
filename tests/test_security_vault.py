@@ -354,6 +354,75 @@ class TestSafeBundle(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Duplicate archive member"):
                 import_safe_bundle(dup_bundle, dst_db, signing_key=key)
 
+    def test_import_safe_bundle_closes_fd_when_zip_open_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_db = root / "src.db"
+            bundle = root / "bundle.zip"
+            dst_dir = root / "dst_box"
+            dst_db = dst_dir / "restored.db"
+            _create_sample_sqlite(src_db, [("k", "v")])
+            key = b"\x91" * 32
+            export_safe_bundle(src_db, bundle, signing_key=key)
+
+            orig_open = zipfile.ZipFile.open
+
+            def _failing_open(self_zf: zipfile.ZipFile, name: object, *args: object, **kwargs: object):
+                member_name = getattr(name, "filename", name)
+                if member_name == "memory.sqlite3":
+                    raise RuntimeError("simulated zf.open failure")
+                return orig_open(self_zf, name, *args, **kwargs)
+
+            with (
+                mock.patch.object(zipfile.ZipFile, "open", _failing_open),
+                mock.patch.object(vault.os, "fdopen", wraps=os.fdopen) as spy_fdopen,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "simulated zf.open failure"):
+                    import_safe_bundle(bundle, dst_db, signing_key=key)
+
+            self.assertEqual(spy_fdopen.call_count, 1)
+            self.assertFalse(dst_db.exists())
+            leftover_tmps = list(dst_dir.glob(".reiji_import_*.tmp")) if dst_dir.exists() else []
+            self.assertEqual(leftover_tmps, [])
+
+    def test_import_safe_bundle_removes_stale_wal_and_shm_on_replace(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_db = root / "src.db"
+            bundle = root / "bundle.zip"
+            dst_db = root / "restored.db"
+            wal_path = Path(f"{dst_db}-wal")
+            shm_path = Path(f"{dst_db}-shm")
+            rows = [("k1", "clean_v1"), ("k2", "clean_v2")]
+            _create_sample_sqlite(src_db, rows)
+            key = b"\x92" * 32
+            export_safe_bundle(src_db, bundle, signing_key=key)
+
+            # 1) Fresh import cleans up any orphaned -wal/-shm sidecars
+            wal_path.write_bytes(b"stale-wal-bytes")
+            shm_path.write_bytes(b"stale-shm-bytes")
+            res_import = import_safe_bundle(bundle, dst_db, signing_key=key)
+            self.assertEqual(res_import["status"], "imported")
+            self.assertFalse(wal_path.exists())
+            self.assertFalse(shm_path.exists())
+            self.assertEqual(_read_sample_sqlite(dst_db), rows)
+
+            # 2) Overwrite replaces DB and deletes stale -wal/-shm sidecars
+            conn = sqlite3.connect(str(dst_db))
+            try:
+                conn.execute("INSERT INTO memories (key, val) VALUES (?, ?)", ("k3", "dirty_local"))
+                conn.commit()
+            finally:
+                conn.close()
+            wal_path.write_bytes(b"dirty-wal-payload")
+            shm_path.write_bytes(b"dirty-shm-payload")
+
+            res_overwrite = import_safe_bundle(bundle, dst_db, signing_key=key, overwrite=True)
+            self.assertEqual(res_overwrite["status"], "overwritten")
+            self.assertFalse(wal_path.exists())
+            self.assertFalse(shm_path.exists())
+            self.assertEqual(_read_sample_sqlite(dst_db), rows)
+
 
 if __name__ == "__main__":
     unittest.main()

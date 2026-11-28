@@ -626,6 +626,7 @@ class MemoRrfReranker:
         vocab = engine.cards.list_tags(domain=domain)
 
         # Build fast lookup maps from normalized surface forms to canonical tag names.
+        # Register all exact canonical names first so no earlier alias can shadow them.
         form_to_canonical: dict[str, str] = {}
         canonical_usage: dict[str, int] = {}
         canonical_set: set[str] = set()
@@ -636,7 +637,10 @@ class MemoRrfReranker:
             canonical_usage[canonical] = max(
                 canonical_usage.get(canonical, 0), int(entry.get("usage_count", 0))
             )
-            form_to_canonical.setdefault(canonical_norm, canonical)
+            if canonical_norm:
+                form_to_canonical.setdefault(canonical_norm, canonical)
+        for entry in vocab:
+            canonical = str(entry["canonical_name"])
             for alias in entry.get("aliases", ()):
                 alias_norm = _normalize_text(str(alias))
                 if alias_norm:
@@ -1028,7 +1032,12 @@ class MemoRrfReranker:
 
 def _add_json_flag_if_missing(parser: argparse.ArgumentParser) -> None:
     if "--json" not in getattr(parser, "_option_string_actions", {}):
-        parser.add_argument("--json", action="store_true", help="Emit JSON output")
+        parser.add_argument(
+            "--json",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="Emit JSON output",
+        )
 
 
 def _configure_rerank_subparser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:

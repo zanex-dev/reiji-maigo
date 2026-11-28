@@ -654,21 +654,135 @@ class ThermalSyncManager:
                 except (TypeError, ValueError):
                     continue
 
-    def _save_cursors(self) -> None:
+    class _CursorLock:
+        """Cross-process advisory file lock on ``path.with_suffix('.lock')``."""
+
+        def __init__(self, path: Path, timeout_s: float = 5.0) -> None:
+            self._lock_path = path.with_suffix(".lock")
+            self._timeout_s = max(0.0, float(timeout_s))
+            self._fd: int | None = None
+            self._acquired = False
+
+        def __enter__(self) -> bool:
+            import time as _time
+
+            self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+            deadline = _time.monotonic() + self._timeout_s
+            while True:
+                try:
+                    if self._fd is None:
+                        self._fd = os.open(os.fspath(self._lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                    if os.name == "nt":
+                        import msvcrt
+
+                        os.lseek(self._fd, 0, os.SEEK_SET)
+                        msvcrt.locking(self._fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self._acquired = True
+                    return True
+                except OSError:
+                    if _time.monotonic() >= deadline:
+                        return False
+                    _time.sleep(0.01)
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            if self._fd is not None:
+                if self._acquired:
+                    try:
+                        if os.name == "nt":
+                            import msvcrt
+
+                            os.lseek(self._fd, 0, os.SEEK_SET)
+                            msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(self._fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    os.close(self._fd)
+                except OSError:
+                    pass
+                self._fd = None
+                self._acquired = False
+
+    @classmethod
+    def _cursor_lock(cls, path: Path, timeout_s: float = 5.0) -> Any:
+        return cls._CursorLock(path, timeout_s=timeout_s)
+
+    def _save_cursors(
+        self,
+        updated_keys: tuple[str, ...] | list[str] | set[str] | None = None,
+    ) -> None:
         store = self._cursor_store_path
         if store is None:
             return
-        try:
-            store.parent.mkdir(parents=True, exist_ok=True)
-            serialized = {key: cur.to_dict() for key, cur in self._cursors.items()}
-            tmp = store.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps(serialized, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            os.replace(tmp, store)
-        except OSError:
-            return
+        import sys
+        import threading
+        import time
+        import uuid
+
+        tmp: Path | None = None
+        with self._cursor_lock(store) as acquired:
+            if not acquired:
+                sys.stderr.write(
+                    f"[reiji-maigo] WARN: cursor lock timeout ({store.with_suffix('.lock')}), skipping cursor update\n"
+                )
+                return
+            try:
+                store.parent.mkdir(parents=True, exist_ok=True)
+                merged: dict[str, Any] = {}
+                if store.is_file():
+                    try:
+                        existing = json.loads(store.read_text(encoding="utf-8"))
+                        if isinstance(existing, dict):
+                            merged = existing
+                    except (OSError, json.JSONDecodeError):
+                        merged = {}
+
+                keys_to_write = (
+                    list(updated_keys)
+                    if updated_keys is not None
+                    else list(self._cursors.keys())
+                )
+                for key in keys_to_write:
+                    cur = self._cursors.get(key)
+                    if cur is not None:
+                        merged[key] = cur.to_dict()
+
+                tmp = store.with_name(
+                    f"{store.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
+                )
+                tmp.write_text(
+                    json.dumps(merged, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp, store)
+                        return
+                    except PermissionError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.005 * (attempt + 1))
+            except OSError:
+                if tmp is not None:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                return
+            except BaseException:
+                if tmp is not None:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
 
     def get_cursor(self, path: Path | str) -> TranscriptCursor | None:
         return self._cursors.get(self._cursor_key(Path(path)))
@@ -837,7 +951,7 @@ class ThermalSyncManager:
             last_sync_epoch=round(now, 3),
         )
         self._cursors[key] = cursor
-        self._save_cursors()
+        self._save_cursors(updated_keys=(key,))
 
         snapshot = evaluate_thermal_state(
             last_activity_epoch=latest_epoch,

@@ -619,6 +619,7 @@ class StarPanelBridgePlugin:
         import tkinter as tk  # noqa: PLC0415 — lazy UI import
 
         root_frame = tk.Frame(parent, bg=THEME["bg_root"], padx=10, pady=10)
+        root_frame.pack(fill="both", expand=True)
 
         # Header row
         header = tk.Frame(root_frame, bg=THEME["bg_root"])

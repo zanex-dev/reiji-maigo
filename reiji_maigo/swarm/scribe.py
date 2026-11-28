@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from reiji_maigo import SourceSpan
-from reiji_maigo.pool.active_pool import VALID_SCOPES, VALID_STATUSES
+from reiji_maigo.pool.active_pool import OFF_POOL_STATUSES, VALID_SCOPES, VALID_STATUSES
 from reiji_maigo.swarm.guards import ScribeCapabilities
 from reiji_maigo.swarm.runner import SwarmCallResult, SwarmModelRunner
 
@@ -69,7 +69,7 @@ SCRIBE_L0_PREFIX: str = (
     '      "title": "<concise entity-resolved title; required for create_event>",\n'
     '      "scope": "quest" | "micro",\n'
     '      "step": "<single concise factual step with resolved entities>",\n'
-    '      "status": "active" | "blocked" | "done" | "aborted" | "hibernated" | "dropped",\n'
+    '      "status": "active" | "blocked" | "done" | "aborted",\n'
     '      "span": {"episode_id": "<str>", "turn_start": <int>, "turn_end": <int>},\n'
     '      "detail": {\n'
     '        "summary": "<concise Level-2 drawer summary>",\n'
@@ -85,7 +85,9 @@ SCRIBE_L0_PREFIX: str = (
 )
 
 _VALID_SCOPE_SET = frozenset(VALID_SCOPES)
+_OFF_POOL_STATUS_SET = frozenset(OFF_POOL_STATUSES)
 _VALID_STATUS_SET = frozenset(VALID_STATUSES)
+_WRITABLE_STATUS_SET = _VALID_STATUS_SET - _OFF_POOL_STATUS_SET
 _DEFAULT_SCOPE = "quest" if "quest" in _VALID_SCOPE_SET else next(iter(VALID_SCOPES))
 _STATUS_ALIASES: dict[str, str] = {
     "resolved": "done",
@@ -93,7 +95,6 @@ _STATUS_ALIASES: dict[str, str] = {
     "finished": "done",
     "cancelled": "aborted",
     "canceled": "aborted",
-    "paused": "hibernated",
     "stalled": "blocked",
 }
 
@@ -105,7 +106,9 @@ def _normalize_status(raw_status: Any) -> str | None:
     if not cleaned:
         return None
     mapped = _STATUS_ALIASES.get(cleaned, cleaned)
-    return mapped if mapped in _VALID_STATUS_SET else None
+    if mapped in _OFF_POOL_STATUS_SET:
+        return None
+    return mapped if mapped in _WRITABLE_STATUS_SET else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -494,12 +497,29 @@ class ScribeAgent:
                 elapsed_ms=elapsed_ms,
             )
 
-    def _event_exists(self, event_id: str) -> bool:
+    def _get_event_safe(self, event_id: str) -> Any | None:
         try:
-            ev = self._caps.get_event(event_id)
+            return self._caps.get_event(event_id)
         except (KeyError, LookupError, ValueError):
+            return None
+
+    @staticmethod
+    def _is_off_pool_event(ev: Any) -> bool:
+        if ev is None:
             return False
-        return ev is not None
+        raw_status = (
+            ev.get("status") if isinstance(ev, Mapping) else getattr(ev, "status", None)
+        )
+        return (
+            isinstance(raw_status, str)
+            and raw_status.strip().lower() in _OFF_POOL_STATUS_SET
+        )
+
+    def _event_exists(self, event_id: str) -> bool:
+        ev = self._get_event_safe(event_id)
+        if ev is None or self._is_off_pool_event(ev):
+            return False
+        return True
 
     def _save_merged_detail(
         self,
@@ -596,34 +616,39 @@ class ScribeAgent:
 
                 valid_status = _normalize_status(item.get("status"))
 
-                if event_id and self._event_exists(event_id):
-                    self._caps.append_step(
-                        event_id,
-                        step,
-                        span,
-                        status=valid_status,
-                        now_iso=now_iso,
-                    )
-                    if event_id not in created_ids:
-                        _append_unique(updated_ids, event_id)
-                    self._save_merged_detail(event_id, item.get("detail"), now_iso=now_iso)
-                else:
-                    # Graceful fallback if model referenced a non-existent event_id
-                    fallback_title = str(item.get("title") or step[:80]).strip()
-                    raw_scope = str(item.get("scope") or _DEFAULT_SCOPE).strip().lower()
-                    scope = raw_scope if raw_scope in _VALID_SCOPE_SET else _DEFAULT_SCOPE
-                    ev = self._caps.create_event(
-                        fallback_title,
-                        step,
-                        span,
-                        scope=scope,
-                        now_iso=now_iso,
-                    )
-                    new_id = str(ev.event_id)
-                    _append_unique(created_ids, new_id)
-                    if valid_status is not None and valid_status != "active":
-                        self._caps.update_status(new_id, valid_status, now_iso=now_iso)
-                    self._save_merged_detail(new_id, item.get("detail"), now_iso=now_iso)
+                if event_id:
+                    existing_ev = self._get_event_safe(event_id)
+                    if existing_ev is not None:
+                        if self._is_off_pool_event(existing_ev):
+                            # Refuse mutating archived/dropped/hibernated off-pool events.
+                            continue
+                        self._caps.append_step(
+                            event_id,
+                            step,
+                            span,
+                            status=valid_status,
+                            now_iso=now_iso,
+                        )
+                        if event_id not in created_ids:
+                            _append_unique(updated_ids, event_id)
+                        self._save_merged_detail(event_id, item.get("detail"), now_iso=now_iso)
+                        continue
+                # Graceful fallback if model referenced a non-existent event_id
+                fallback_title = str(item.get("title") or step[:80]).strip()
+                raw_scope = str(item.get("scope") or _DEFAULT_SCOPE).strip().lower()
+                scope = raw_scope if raw_scope in _VALID_SCOPE_SET else _DEFAULT_SCOPE
+                ev = self._caps.create_event(
+                    fallback_title,
+                    step,
+                    span,
+                    scope=scope,
+                    now_iso=now_iso,
+                )
+                new_id = str(ev.event_id)
+                _append_unique(created_ids, new_id)
+                if valid_status is not None and valid_status != "active":
+                    self._caps.update_status(new_id, valid_status, now_iso=now_iso)
+                self._save_merged_detail(new_id, item.get("detail"), now_iso=now_iso)
                 continue
 
             if op in ("update_status", "status"):

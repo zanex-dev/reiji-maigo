@@ -5,11 +5,22 @@ from __future__ import annotations
 import re
 import unicodedata
 
-# Match contiguous CJK ideographs/kana runs OR ASCII alphanumeric/underscore identifiers.
+# Match contiguous CJK/Hangul runs OR Unicode word runs outside that bigram range.
 _SEGMENT_RE = re.compile(
-    r"(?P<cjk>[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+)"
-    r"|(?P<word>[A-Za-z0-9_]+)"
+    r"(?P<cjk>[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]+)"
+    r"|(?P<word>[^\W\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]+)"
 )
+
+
+def _normalize_text(text: str) -> str:
+    """Fold Unicode combining accents via NFKD->strip->NFKC while preserving Kana voiced marks."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    stripped = "".join(
+        ch
+        for ch in decomposed
+        if not unicodedata.combining(ch) or ch in ("\u3099", "\u309a")
+    )
+    return unicodedata.normalize("NFKC", stripped)
 
 
 def _cjk_bigrams(run: str) -> list[str]:
@@ -32,7 +43,7 @@ def tokenize_for_fts(text: str, *, include_unigrams: bool = False) -> str:
     if not text:
         return ""
 
-    normalized = unicodedata.normalize("NFKC", text)
+    normalized = _normalize_text(text)
     tokens: list[str] = []
     unigrams: list[str] = []
     seen_single_chars: set[str] = set()
@@ -68,7 +79,7 @@ def extract_single_cjk_fallback_terms(query: str) -> list[str]:
     if not query or not query.strip():
         return []
 
-    normalized = unicodedata.normalize("NFKC", query)
+    normalized = _normalize_text(query)
     terms: list[str] = []
     seen: set[str] = set()
     has_single_cjk = False
@@ -103,7 +114,7 @@ def build_fts_query(query: str) -> str:
     if not query or not query.strip():
         return ""
 
-    normalized = unicodedata.normalize("NFKC", query)
+    normalized = _normalize_text(query)
     clauses: list[str] = []
     seen: set[str] = set()
 

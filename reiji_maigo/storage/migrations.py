@@ -11,7 +11,9 @@ import sqlite3
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-CURRENT_SCHEMA_VERSION: int = 2
+from .tokenizer import tokenize_for_fts
+
+CURRENT_SCHEMA_VERSION: int = 3
 
 _BUSINESS_TABLE_NAMES: frozenset[str] = frozenset(
     {
@@ -204,6 +206,41 @@ def _migrate_v2_importer_and_indexes(conn: sqlite3.Connection) -> None:
             )
 
 
+def _migrate_v3_rebuild_unicode_fts(conn: sqlite3.Connection) -> None:
+    """Rebuild raw_turns_fts using the Unicode/accent-folding tokenizer."""
+    tables = _list_user_tables(conn)
+    if "raw_turns" not in tables or "raw_turns_fts" not in tables:
+        return
+    cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(raw_turns);").fetchall()
+    }
+    if not {"turn_id", "content"}.issubset(cols):
+        return
+
+    conn.execute("DELETE FROM raw_turns_fts;")
+    read_cur = conn.execute(
+        "SELECT turn_id, content FROM raw_turns ORDER BY turn_id ASC;"
+    )
+    while True:
+        batch = read_cur.fetchmany(500)
+        if not batch:
+            break
+        conn.executemany(
+            "INSERT INTO raw_turns_fts (rowid, tokenized_content) VALUES (?, ?);",
+            [
+                (
+                    int(row[0]),
+                    tokenize_for_fts(
+                        "" if row[1] is None else str(row[1]),
+                        include_unigrams=True,
+                    ),
+                )
+                for row in batch
+            ],
+        )
+
+
 DEFAULT_MIGRATIONS: tuple[SchemaMigrationStep, ...] = (
     SchemaMigrationStep(
         version=1,
@@ -214,6 +251,11 @@ DEFAULT_MIGRATIONS: tuple[SchemaMigrationStep, ...] = (
         version=2,
         name="v2_import_fingerprints_and_indexes",
         upgrade=_migrate_v2_importer_and_indexes,
+    ),
+    SchemaMigrationStep(
+        version=3,
+        name="v3_rebuild_unicode_fts",
+        upgrade=_migrate_v3_rebuild_unicode_fts,
     ),
 )
 

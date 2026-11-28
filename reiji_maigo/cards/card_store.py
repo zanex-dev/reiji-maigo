@@ -490,6 +490,10 @@ class CardStore:
             raise ValueError("Replacement MemoryCard must bind at least one SourceSpan")
         if new_card.lifecycle_status not in VALID_LIFECYCLE_STATUSES:
             raise ValueError(f"Invalid lifecycle_status {new_card.lifecycle_status!r}")
+        if new_card.lifecycle_status != "active":
+            raise ValueError(
+                f"Replacement MemoryCard must have lifecycle_status='active', got {new_card.lifecycle_status!r}"
+            )
 
         ts = _utc_now_iso() if now_iso is None else str(now_iso)
 
@@ -517,7 +521,7 @@ class CardStore:
                     updated_at=ts,
                 )
 
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE memory_cards
                 SET lifecycle_status = 'superseded',
@@ -525,9 +529,27 @@ class CardStore:
                     superseded_by = ?,
                     updated_at = ?
                 WHERE card_id = ?
+                  AND lifecycle_status = 'active'
                 """,
                 (ts, new_card.card_id, ts, old_card_id),
             )
+            if cur.rowcount == 0:
+                current = conn.execute(
+                    "SELECT lifecycle_status, superseded_by FROM memory_cards WHERE card_id = ?",
+                    (old_card_id,),
+                ).fetchone()
+                if (
+                    current is not None
+                    and str(current["lifecycle_status"]) == "superseded"
+                    and current["superseded_by"] == new_card.card_id
+                ):
+                    return self._load_card_in_tx(conn, new_card.card_id)
+                status = str(current["lifecycle_status"]) if current is not None else "missing"
+                sup_by = current["superseded_by"] if current is not None else None
+                detail = f" (already superseded_by={sup_by!r})" if sup_by else ""
+                raise ValueError(
+                    f"Cannot supersede card {old_card_id!r} with lifecycle_status={status!r}{detail}"
+                )
             return self._load_card_in_tx(conn, new_card.card_id)
 
     def revoke_card(self, card_id: str, *, now_iso: str | None = None) -> bool:
@@ -539,24 +561,25 @@ class CardStore:
 
         with self._db.transaction() as conn:
             row = conn.execute(
-                "SELECT card_id, valid_to FROM memory_cards WHERE card_id = ?",
+                "SELECT card_id, lifecycle_status, valid_to FROM memory_cards WHERE card_id = ?",
                 (card_id,),
             ).fetchone()
-            if row is None:
+            if row is None or str(row["lifecycle_status"]) != "active":
                 return False
 
             effective_valid_to = ts if now_iso is not None else (row["valid_to"] or ts)
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE memory_cards
                 SET lifecycle_status = 'revoked',
                     valid_to = ?,
                     updated_at = ?
                 WHERE card_id = ?
+                  AND lifecycle_status = 'active'
                 """,
                 (effective_valid_to, ts, card_id),
             )
-            return True
+            return cur.rowcount > 0
 
     def link_cards(
         self,
@@ -659,17 +682,32 @@ class CardStore:
             active_ids = set(active_by_id.keys())
 
             # Map active cards to their tag_ids and tag_ids to active cards.
-            placeholders = ",".join("?" for _ in active_ids)
-            active_id_list = list(active_ids)
-            tag_link_rows = conn.execute(
-                f"SELECT card_id, tag_id FROM card_tags WHERE card_id IN ({placeholders})",
-                active_id_list,
-            ).fetchall()
+            if domain is None:
+                tag_link_rows = conn.execute(
+                    """
+                    SELECT ct.card_id, ct.tag_id
+                    FROM card_tags ct
+                    JOIN memory_cards mc ON mc.card_id = ct.card_id
+                    WHERE mc.lifecycle_status = 'active'
+                    """
+                ).fetchall()
+            else:
+                tag_link_rows = conn.execute(
+                    """
+                    SELECT ct.card_id, ct.tag_id
+                    FROM card_tags ct
+                    JOIN memory_cards mc ON mc.card_id = ct.card_id
+                    WHERE mc.lifecycle_status = 'active' AND mc.domain = ?
+                    """,
+                    (domain,),
+                ).fetchall()
 
             card_to_tags: dict[str, set[int]] = {cid: set() for cid in active_ids}
             tag_to_cards: dict[int, list[str]] = {}
             for r in tag_link_rows:
                 cid = str(r["card_id"])
+                if cid not in card_to_tags:
+                    continue
                 tid = int(r["tag_id"])
                 card_to_tags[cid].add(tid)
                 tag_to_cards.setdefault(tid, []).append(cid)
@@ -690,20 +728,36 @@ class CardStore:
             # Build active-only adjacency graph from explicit card_links + light shared-tag edges.
             adj: dict[str, dict[str, float]] = {cid: {} for cid in active_ids}
 
-            link_rows = conn.execute(
-                f"""
-                SELECT src_card_id, dst_card_id, weight
-                FROM card_links
-                WHERE src_card_id IN ({placeholders})
-                  AND dst_card_id IN ({placeholders})
-                """,
-                active_id_list + active_id_list,
-            ).fetchall()
+            if domain is None:
+                link_rows = conn.execute(
+                    """
+                    SELECT cl.src_card_id, cl.dst_card_id, cl.weight
+                    FROM card_links cl
+                    JOIN memory_cards src ON src.card_id = cl.src_card_id
+                    JOIN memory_cards dst ON dst.card_id = cl.dst_card_id
+                    WHERE src.lifecycle_status = 'active'
+                      AND dst.lifecycle_status = 'active'
+                    """
+                ).fetchall()
+            else:
+                link_rows = conn.execute(
+                    """
+                    SELECT cl.src_card_id, cl.dst_card_id, cl.weight
+                    FROM card_links cl
+                    JOIN memory_cards src ON src.card_id = cl.src_card_id
+                    JOIN memory_cards dst ON dst.card_id = cl.dst_card_id
+                    WHERE src.lifecycle_status = 'active'
+                      AND src.domain = ?
+                      AND dst.lifecycle_status = 'active'
+                      AND dst.domain = ?
+                    """,
+                    (domain, domain),
+                ).fetchall()
             for r in link_rows:
                 src = str(r["src_card_id"])
                 dst = str(r["dst_card_id"])
                 w = float(r["weight"])
-                if src != dst and w > 0.0:
+                if src != dst and w > 0.0 and src in adj and dst in adj:
                     adj[src][dst] = adj[src].get(dst, 0.0) + w
 
             for cids in tag_to_cards.values():

@@ -427,6 +427,60 @@ class TestEpochColdVaultPlugin(unittest.TestCase):
         self.assertNotIn("C:/Users", source)
         self.assertNotIn("acerola" + "_orion", source.lower())
 
+    def test_render_pulse_banner_reads_real_vault_summary_keys(self) -> None:
+        from reiji_maigo.swarm import SwarmCoordinator
+
+        seeded = self._seed_hot_dataset()
+        now_iso = str(seeded["now_iso"])
+        plugin = create_plugin(vault_dir=self.vault_dir)
+        self.engine.kernel.register_plugin(plugin)
+        self.vault.seal_epoch(self.engine, older_than_days=30, now_iso=now_iso, confirm=True)
+
+        real_summary = self.vault.vault_summary(self.engine)
+        self.assertEqual(real_summary["epoch_count"], 1)
+        self.assertEqual(real_summary["sealed_cards"], 2)
+        self.assertEqual(real_summary["sealed_turns"], 2)
+        self.assertEqual(real_summary["hot_stub_cards"], 2)
+
+        with SwarmCoordinator(self.engine) as coord:
+            base_pulse = coord.pulse_summary()
+
+            # 1) Real vault_summary() keys must be rendered (never stuck at 0)
+            pulse_real = dict(base_pulse)
+            pulse_real["cold_vault"] = {
+                **real_summary,
+                "epoch_count": 3,
+                "sealed_cards": 17,
+                "sealed_turns": 41,
+                "hot_stub_cards": 9,
+            }
+            with mock.patch.object(coord, "pulse_summary", return_value=pulse_real):
+                banner_real = coord.render_pulse_banner()
+            vault_lines_real = [
+                line for line in banner_real.splitlines() if "vault" in line.lower() or "epoch" in line.lower()
+            ]
+            self.assertTrue(vault_lines_real, msg=f"No cold vault line in banner:\n{banner_real}")
+            joined_real = "\n".join(vault_lines_real)
+            for expected in ("3", "17", "41", "9"):
+                self.assertIn(expected, joined_real, msg=f"Missing {expected} in:\n{joined_real}")
+
+            # 2) Legacy alias keys remain supported as fallback
+            pulse_legacy = dict(base_pulse)
+            pulse_legacy["cold_vault"] = {
+                "epochs_count": 4,
+                "archived_cards_count": 19,
+                "archived_turns_count": 53,
+                "cold_stubs_count": 7,
+            }
+            with mock.patch.object(coord, "pulse_summary", return_value=pulse_legacy):
+                banner_legacy = coord.render_pulse_banner()
+            vault_lines_legacy = [
+                line for line in banner_legacy.splitlines() if "vault" in line.lower() or "epoch" in line.lower()
+            ]
+            joined_legacy = "\n".join(vault_lines_legacy)
+            for expected in ("4", "19", "53", "7"):
+                self.assertIn(expected, joined_legacy, msg=f"Missing legacy {expected} in:\n{joined_legacy}")
+
 
 if __name__ == "__main__":
     unittest.main()

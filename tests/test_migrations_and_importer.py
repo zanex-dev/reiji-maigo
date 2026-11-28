@@ -40,7 +40,10 @@ class TestSchemaMigrations(unittest.TestCase):
                     rows = conn.execute(
                         "SELECT version, name FROM schema_migrations ORDER BY version ASC"
                     ).fetchall()
-                    self.assertEqual([int(r["version"]) for r in rows], [1, 2])
+                    self.assertEqual(
+                        [int(r["version"]) for r in rows],
+                        list(range(1, CURRENT_SCHEMA_VERSION + 1)),
+                    )
             self.assertFalse(Path(f"{db_path}.bak-v0").exists())
             self.assertFalse(Path(f"{db_path}.bak-v1").exists())
 

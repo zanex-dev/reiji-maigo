@@ -5,10 +5,10 @@
 - **物理洁净红线**：源码、测试与文档严禁写入本机绝对路径或任何私有扩展包名称；外部能力一律通过 `entry_points("reiji_maigo.plugins")` 单向注入。
 - **插件容错隔离**：所有插件通过 `ReijiKernel` 加载并受环境变量控制；任一插件加载或钩子执行异常不得影响微内核与其他插件运行。
 
-## 2. 模块地图（v0.2.1）
+## 2. 模块地图（v0.3.0）
 - `reiji_maigo/core/contracts.py`：锁定记忆域 `LOCKED_DOMAINS` 及不可变核心数据契约（`SourceSpan`、`PoolEvent`、`MemoryCard`）。
 - `reiji_maigo/core/kernel.py`：容错事件总线 `HookBus`、插件微内核 `ReijiKernel`、三插槽注册（`register_cli` / `register_hooks` / `register_providers`）与 `entry_points("reiji_maigo.plugins")` 加载器。
-- `reiji_maigo/storage/`（含 `sqlite_engine.py`、`migrations.py`）、`reiji_maigo/pool/`、`reiji_maigo/cards/`、`reiji_maigo/engine.py`：SQLite WAL + CJK FTS5 底层账本与幂等 Schema 迁移引擎（`CURRENT_SCHEMA_VERSION = 2`）、活跃记忆池与衰减机制、双时态记忆卡与 PPR 检索及统一门面 `ReijiMemoryEngine`（含 `hybrid_recall` 重排委派与裸核回退，并在 `recall_cards` / `hybrid_recall` 命中活跃卡时按卡去重自动发射 `roi.window_saved`）。
+- `reiji_maigo/storage/`（含 `sqlite_engine.py`、`migrations.py`）、`reiji_maigo/pool/`、`reiji_maigo/cards/`、`reiji_maigo/engine.py`：SQLite WAL + CJK FTS5 底层账本与幂等 Schema 迁移引擎（`CURRENT_SCHEMA_VERSION = 3`）、活跃记忆池与衰减机制、双时态记忆卡与 PPR 检索及统一门面 `ReijiMemoryEngine`（含 `hybrid_recall` 重排委派与裸核回退，并在 `recall_cards` / `hybrid_recall` 命中活跃卡时按卡去重自动发射 `roi.window_saved`）。
 - `reiji_maigo/swarm/`：无头三蜂记忆蜂群子系统：
   - `runner.py`：零依赖 `SwarmModelRunner` 协议、`HttpFlashRunner`、`CallableFlashRunner` 及 L0 前缀 SHA-256 锁定校验。
   - `guards.py`：物理隔离角色能力沙箱（`ScribeCapabilities` / `ScoutCapabilities` / `ArchivistCapabilities`）、`pool_event_notes` 二层暂存表与 `swarm_telemetry` 遥测账本。

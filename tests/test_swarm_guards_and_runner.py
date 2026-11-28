@@ -282,6 +282,58 @@ class TestSwarmRunner(unittest.TestCase):
         with self.assertRaises(ValueError):
             missing_runner.run_shadow_json(role="scribe", locked_system_prefix=prefix, user_payload="p")
 
+    def test_http_flash_runner_wraps_timeout_oserror_and_http_exception(self) -> None:
+        import http.client
+
+        prefix = "L0_LOCKED_TIMEOUT_TEST"
+
+        class _FailingReadResponse:
+            def __init__(self, exc: Exception) -> None:
+                self._exc = exc
+
+            def read(self) -> bytes:
+                raise self._exc
+
+            def __enter__(self) -> _FailingReadResponse:
+                return self
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+                return None
+
+        cases: list[tuple[str, Any, type[Exception]]] = [
+            (
+                "opener_timeout",
+                lambda req, timeout=0.0: (_ for _ in ()).throw(TimeoutError("connect timed out")),
+                TimeoutError,
+            ),
+            (
+                "read_timeout",
+                lambda req, timeout=0.0: _FailingReadResponse(TimeoutError("read timed out")),
+                TimeoutError,
+            ),
+            (
+                "os_connection_reset",
+                lambda req, timeout=0.0: (_ for _ in ()).throw(ConnectionResetError("peer reset")),
+                OSError,
+            ),
+            (
+                "http_incomplete_read",
+                lambda req, timeout=0.0: _FailingReadResponse(http.client.IncompleteRead(b"part", 10)),
+                http.client.HTTPException,
+            ),
+        ]
+
+        for label, opener, expected_cause in cases:
+            with self.subTest(case=label):
+                runner = HttpFlashRunner(base_url="https://example.invalid", opener=opener)
+                with self.assertRaises(SwarmRunnerError) as ctx:
+                    runner.run_shadow_json(
+                        role="scout",
+                        locked_system_prefix=prefix,
+                        user_payload="ping",
+                    )
+                self.assertIsInstance(ctx.exception.__cause__, expected_cause)
+
 
 class TestSwarmTablesAndRoleGuards(unittest.TestCase):
     def setUp(self) -> None:

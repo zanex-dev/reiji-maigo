@@ -105,17 +105,20 @@ class PoolEvent:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PoolEvent:
-        raw_spans = data.get("spans", ())
+        raw_spans = data.get("spans")
+        raw_spans = () if raw_spans is None else raw_spans
         spans = tuple(
             s if isinstance(s, SourceSpan) else SourceSpan.from_dict(s)
             for s in raw_spans
         )
+        raw_steps = data.get("steps")
+        raw_steps = () if raw_steps is None else raw_steps
         return cls(
             event_id=str(data["event_id"]),
             title=str(data["title"]),
             scope=str(data["scope"]),
             status=str(data["status"]),
-            steps=tuple(str(step) for step in data.get("steps", ())),
+            steps=tuple(str(step) for step in raw_steps),
             checkpoint_summary=str(data.get("checkpoint_summary", "")),
             spans=spans,
             hit_count=int(data.get("hit_count", 0)),
@@ -181,11 +184,14 @@ class MemoryCard:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> MemoryCard:
-        raw_spans = data.get("spans", ())
+        raw_spans = data.get("spans")
+        raw_spans = () if raw_spans is None else raw_spans
         spans = tuple(
             s if isinstance(s, SourceSpan) else SourceSpan.from_dict(s)
             for s in raw_spans
         )
+        raw_tags = data.get("tags")
+        raw_tags = () if raw_tags is None else raw_tags
         return cls(
             card_id=str(data["card_id"]),
             domain=str(data["domain"]),
@@ -196,7 +202,7 @@ class MemoryCard:
             valid_from=str(data["valid_from"]),
             valid_to=None if data.get("valid_to") is None else str(data["valid_to"]),
             superseded_by=None if data.get("superseded_by") is None else str(data["superseded_by"]),
-            tags=tuple(str(tag) for tag in data.get("tags", ())),
+            tags=tuple(str(tag) for tag in raw_tags),
             spans=spans,
             foresight_note=str(data.get("foresight_note", "")),
             foresight_until=None if data.get("foresight_until") is None else str(data["foresight_until"]),
