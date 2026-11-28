@@ -438,6 +438,7 @@ class ScoutAgent:
                 actions_executed=[],
                 prompt_tokens=0,
                 completion_tokens=0,
+                cached_l0_tokens=0,
                 elapsed_ms=0,
                 prefix_sha256="",
             )
@@ -464,6 +465,7 @@ class ScoutAgent:
 
         total_prompt_tokens = 0
         total_completion_tokens = 0
+        total_cached_l0_tokens = 0
         total_elapsed_ms = 0
         last_prefix_sha256 = ""
         rounds_used = 0
@@ -493,6 +495,7 @@ class ScoutAgent:
             )
             total_prompt_tokens += call_result.prompt_tokens
             total_completion_tokens += call_result.completion_tokens
+            total_cached_l0_tokens += call_result.cached_l0_tokens
             total_elapsed_ms += call_result.elapsed_ms
             last_prefix_sha256 = call_result.prefix_sha256
 
@@ -556,6 +559,7 @@ class ScoutAgent:
             actions_executed=actions_log,
             prompt_tokens=total_prompt_tokens,
             completion_tokens=total_completion_tokens,
+            cached_l0_tokens=total_cached_l0_tokens,
             elapsed_ms=total_elapsed_ms,
             prefix_sha256=last_prefix_sha256,
         )
@@ -1040,6 +1044,7 @@ class ScoutAgent:
         actions_executed: list[str],
         prompt_tokens: int,
         completion_tokens: int,
+        cached_l0_tokens: int = 0,
         elapsed_ms: int,
         prefix_sha256: str,
     ) -> None:
@@ -1058,6 +1063,7 @@ class ScoutAgent:
                 "actions_executed": actions_executed,
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
+                "cached_l0_tokens": cached_l0_tokens,
                 "elapsed_ms": elapsed_ms,
                 "prefix_sha256": prefix_sha256,
             },

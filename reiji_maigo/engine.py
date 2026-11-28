@@ -724,12 +724,16 @@ class ReijiMemoryEngine:
                 items: Iterable[Any] = cards["cards"]
             elif isinstance(cards.get("results"), (list, tuple)):
                 items = cards["results"]
+            elif isinstance(cards.get("items"), (list, tuple)):
+                items = cards["items"]
             else:
                 items = (cards,)
         elif isinstance(cards, (str, bytes)) or not isinstance(cards, Iterable):
             return
         else:
             items = cards
+
+        from reiji_maigo.pool.active_pool import estimate_tokens
 
         saved_tokens = 0
         newly_credited: list[str] = []
@@ -764,7 +768,7 @@ class ReijiMemoryEngine:
             seen_in_batch.add(card_id)
             newly_credited.append(card_id)
 
-            raw_chars = 0
+            raw_tokens = 0
             try:
                 evidence_turns = self.cards.read_evidence_level2(card_id, pad=0)
             except Exception:
@@ -785,11 +789,11 @@ class ReijiMemoryEngine:
                                 txt = val
                                 break
                         if txt:
-                            raw_chars += len(txt)
-                    elif isinstance(turn, str):
-                        raw_chars += len(turn)
+                            raw_tokens += estimate_tokens(txt)
+                    elif isinstance(turn, str) and turn:
+                        raw_tokens += estimate_tokens(turn)
 
-            if raw_chars > 0:
+            if raw_tokens > 0:
                 if state_val is None:
                     try:
                         loaded = self.cards.get_card(card_id)
@@ -801,8 +805,7 @@ class ReijiMemoryEngine:
                     state_text = json.dumps(state_val, ensure_ascii=False)
                 else:
                     state_text = str(state_val or "")
-                raw_tokens = raw_chars // 4
-                state_tokens = len(state_text) // 4
+                state_tokens = estimate_tokens(state_text)
                 net_saved = raw_tokens - state_tokens
                 if net_saved > 0:
                     saved_tokens += net_saved
@@ -835,6 +838,7 @@ class ReijiMemoryEngine:
         *,
         min_tag_hits: int = 1,
         top_k: int = 3,
+        record_saving: bool = True,
     ) -> list[MemoryCard]:
         results = self.cards.recall_level1(
             domain,
@@ -842,7 +846,7 @@ class ReijiMemoryEngine:
             min_tag_hits=min_tag_hits,
             top_k=top_k,
         )
-        if results:
+        if results and record_saving:
             self._emit_recall_saving(results, source="recall_cards")
         return results
 
@@ -854,6 +858,7 @@ class ReijiMemoryEngine:
         query_tags: Iterable[str] = (),
         top_k: int = 3,
         now_iso: str | None = None,
+        record_saving: bool = True,
     ) -> Any:
         """Delegate hybrid recall to the active ``reranker`` provider, falling back to ``recall_cards``."""
         reranker = None
@@ -884,7 +889,7 @@ class ReijiMemoryEngine:
                     top_k=top_k,
                     now_iso=now_iso,
                 )
-                if results:
+                if results and record_saving:
                     self._emit_recall_saving(results, source="hybrid_recall")
                 return results
             if callable(reranker):
@@ -896,22 +901,195 @@ class ReijiMemoryEngine:
                     top_k=top_k,
                     now_iso=now_iso,
                 )
-                if results:
+                if results and record_saving:
                     self._emit_recall_saving(results, source="hybrid_recall")
                 return results
 
-        fallback_tags = [str(tag).strip() for tag in tag_tuple if str(tag).strip()]
-        if not fallback_tags and query and str(query).strip():
-            fallback_tags = [tok for tok in str(query).strip().split() if tok]
-        if not fallback_tags:
+        if top_k <= 0:
             return []
-        results = self.recall_cards(
-            domain,
-            fallback_tags,
-            min_tag_hits=1,
-            top_k=top_k,
-        )
-        if results:
+
+        query_text = str(query).strip() if query is not None else ""
+        fallback_tags: list[str] = []
+        seen_tags: set[str] = set()
+        for tag in tag_tuple:
+            cleaned = str(tag).strip()
+            if cleaned and cleaned not in seen_tags:
+                seen_tags.add(cleaned)
+                fallback_tags.append(cleaned)
+        if query_text:
+            for tok in query_text.split():
+                if tok and tok not in seen_tags:
+                    seen_tags.add(tok)
+                    fallback_tags.append(tok)
+
+        if not fallback_tags and not query_text:
+            return []
+
+        results: list[Any] = []
+        seen_ids: set[str] = set()
+        if fallback_tags:
+            tag_hits = self.recall_cards(
+                domain,
+                fallback_tags,
+                min_tag_hits=1,
+                top_k=top_k,
+                record_saving=False,
+            )
+            for card in tag_hits:
+                c_id = getattr(card, "card_id", None)
+                if c_id and c_id not in seen_ids:
+                    seen_ids.add(c_id)
+                    results.append(card)
+
+        if len(results) < top_k and query_text:
+            from reiji_maigo.storage.tokenizer import tokenize_for_fts
+
+            q_tokens = [tok for tok in tokenize_for_fts(query_text).split() if tok]
+            if not q_tokens:
+                q_tokens = [
+                    tok
+                    for tok in tokenize_for_fts(
+                        query_text, include_unigrams=True
+                    ).split()
+                    if tok
+                ]
+            q_tokens_set = set(q_tokens)
+            query_lower = query_text.lower()
+            raw_terms = {tok.lower() for tok in query_text.split() if tok.strip()}
+
+            fts_hits = self.db.search_turns_fts(
+                query_text,
+                limit=max(top_k * 4, 12),
+            )
+            fts_by_episode: dict[str, list[tuple[int, float]]] = {}
+            for rank, hit in enumerate(fts_hits):
+                ep = str(hit.get("episode_id", ""))
+                turn_id = hit.get("turn_id")
+                if ep and isinstance(turn_id, int):
+                    fts_by_episode.setdefault(ep, []).append(
+                        (turn_id, 2.0 / (rank + 1))
+                    )
+
+            with self.db.read_connection() as conn:
+                active_rows = conn.execute(
+                    """
+                    SELECT
+                        c.card_id,
+                        c.title,
+                        c.state_json,
+                        c.spans_json,
+                        c.foresight_note,
+                        c.updated_at,
+                        COALESCE(GROUP_CONCAT(mt.canonical_name, ' '), '') AS tags_text
+                    FROM memory_cards AS c
+                    LEFT JOIN card_tags AS ct ON ct.card_id = c.card_id
+                    LEFT JOIN memory_tags AS mt ON mt.tag_id = ct.tag_id
+                    WHERE c.lifecycle_status = 'active'
+                      AND (? IS NULL OR c.domain = ?)
+                    GROUP BY c.card_id
+                    ORDER BY c.updated_at DESC, c.created_at DESC
+                    """,
+                    (domain, domain),
+                ).fetchall()
+
+            scored: list[tuple[float, str, str]] = []
+            for row in active_rows:
+                card_id = str(row["card_id"])
+                if card_id in seen_ids:
+                    continue
+
+                title_str = str(row["title"] or "")
+                state_str = str(row["state_json"] or "")
+                foresight_str = str(row["foresight_note"] or "")
+                tags_str = str(row["tags_text"] or "")
+                haystack_raw = (
+                    f"{title_str}\n{state_str}\n{foresight_str}\n{tags_str}"
+                ).lower()
+
+                lexical_score = 0.0
+                if q_tokens_set or raw_terms:
+                    haystack_tokens = set(
+                        tokenize_for_fts(
+                            haystack_raw, include_unigrams=True
+                        ).split()
+                    )
+                    token_hits = sum(
+                        1 for tok in q_tokens_set if tok in haystack_tokens
+                    )
+                    substr_hits = sum(
+                        1 for term in raw_terms if term in haystack_raw
+                    )
+                    title_lower = title_str.lower()
+                    title_hits = sum(
+                        1 for term in raw_terms if term in title_lower
+                    )
+                    if token_hits > 0 or substr_hits > 0:
+                        lexical_score = (
+                            token_hits * 1.0
+                            + substr_hits * 1.5
+                            + title_hits * 1.0
+                            + (2.0 if query_lower in haystack_raw else 0.0)
+                        )
+
+                fts_score = 0.0
+                if fts_by_episode:
+                    try:
+                        spans_raw = json.loads(str(row["spans_json"] or "[]"))
+                    except (TypeError, ValueError):
+                        spans_raw = []
+                    if isinstance(spans_raw, list):
+                        matched_turns: set[tuple[str, int]] = set()
+                        for span_item in spans_raw:
+                            if isinstance(span_item, Mapping):
+                                ep = str(span_item.get("episode_id", ""))
+                                t_start = span_item.get("turn_start")
+                                t_end = span_item.get("turn_end")
+                            elif (
+                                isinstance(span_item, (list, tuple))
+                                and len(span_item) >= 3
+                            ):
+                                ep = str(span_item[0])
+                                t_start, t_end = span_item[1], span_item[2]
+                            else:
+                                continue
+                            if (
+                                not ep
+                                or ep not in fts_by_episode
+                                or not isinstance(t_start, int)
+                                or not isinstance(t_end, int)
+                            ):
+                                continue
+                            for turn_id, weight in fts_by_episode[ep]:
+                                if (
+                                    t_start <= turn_id <= t_end
+                                    and (ep, turn_id) not in matched_turns
+                                ):
+                                    matched_turns.add((ep, turn_id))
+                                    fts_score += weight
+
+                total_score = lexical_score + fts_score
+                if total_score > 0.0:
+                    scored.append(
+                        (total_score, str(row["updated_at"] or ""), card_id)
+                    )
+
+            scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            get_card = getattr(self.cards, "get_card", None)
+            for _score, _updated, card_id in scored:
+                if len(results) >= top_k:
+                    break
+                if card_id in seen_ids or not callable(get_card):
+                    continue
+                card_obj = get_card(card_id)
+                if (
+                    card_obj is not None
+                    and getattr(card_obj, "lifecycle_status", "active") == "active"
+                ):
+                    seen_ids.add(card_id)
+                    results.append(card_obj)
+
+        results = results[:top_k]
+        if results and record_saving:
             self._emit_recall_saving(results, source="hybrid_recall")
         return results
 
@@ -924,8 +1102,14 @@ class ReijiMemoryEngine:
         *,
         limit: int = 2,
         pad: int = 3,
+        enqueue_backfill: bool = True,
     ) -> list[dict[str, Any]]:
-        return self.cards.deep_slice_level3(query, limit=limit, pad=pad)
+        return self.cards.deep_slice_level3(
+            query,
+            limit=limit,
+            pad=pad,
+            enqueue_backfill=enqueue_backfill,
+        )
 
     def status(self) -> dict[str, Any]:
         """Return a structured status overview of kernel, storage, pool, and card counts."""

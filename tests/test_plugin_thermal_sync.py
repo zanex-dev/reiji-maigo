@@ -414,6 +414,54 @@ class ThermalSyncManagerAndPluginTests(unittest.TestCase):
         self.assertGreater(res["synced_turns"], 0)
         self.assertLess(res["synced_turns"], 120)
 
+    def test_nested_transcript_default_episode_id_avoids_collision(self) -> None:
+        import sqlite3
+        from reiji_maigo.plugins.thermal_sync import _infer_default_episode_id
+
+        t0 = 1_700_000_000.0
+        conv_a = "11111111-aaaa-4444-8888-aaaaaaaaaaaa"
+        conv_b = "22222222-bbbb-4444-8888-bbbbbbbbbbbb"
+        path_a = self.root / conv_a / ".system_generated" / "logs" / "transcript_full.jsonl"
+        path_b = self.root / conv_b / ".system_generated" / "logs" / "transcript_full.jsonl"
+        path_a.parent.mkdir(parents=True, exist_ok=True)
+        path_b.parent.mkdir(parents=True, exist_ok=True)
+
+        path_a.write_text(
+            json.dumps({"role": "user", "content": "session A turn", "timestamp": t0}) + "\n",
+            encoding="utf-8",
+        )
+        path_b.write_text(
+            json.dumps({"role": "user", "content": "session B turn", "timestamp": t0 + 1.0}) + "\n",
+            encoding="utf-8",
+        )
+
+        self.assertEqual(_infer_default_episode_id(path_a), f"thermal:{conv_a[:12]}")
+        self.assertEqual(_infer_default_episode_id(path_b), f"thermal:{conv_b[:12]}")
+        self.assertEqual(
+            _infer_default_episode_id(self.root / "custom_ep.jsonl"),
+            "thermal:custom_ep",
+        )
+        self.assertEqual(
+            _infer_default_episode_id(self.root / "plain_dir" / "transcript.jsonl"),
+            "thermal:transcript",
+        )
+
+        mgr = ThermalSyncManager(self.engine)
+        res_a = mgr.sync_tail(path_a, now_epoch=t0 + 10.0)
+        res_b = mgr.sync_tail(path_b, now_epoch=t0 + 10.0)
+        self.assertEqual(res_a["synced_turns"], 1)
+        self.assertEqual(res_b["synced_turns"], 1)
+
+        conn = sqlite3.connect(self.engine.home / "reiji_maigo.db")
+        try:
+            ep_ids = {
+                row[0]
+                for row in conn.execute("SELECT DISTINCT episode_id FROM raw_turns").fetchall()
+            }
+        finally:
+            conn.close()
+        self.assertEqual(ep_ids, {f"thermal:{conv_a[:12]}", f"thermal:{conv_b[:12]}"})
+
     def test_plugin_source_hygiene_and_no_package_init(self) -> None:
         plugin_path = Path(__file__).resolve().parents[1] / "reiji_maigo" / "plugins" / "thermal_sync.py"
         src = plugin_path.read_text(encoding="utf-8").lower()

@@ -12,6 +12,7 @@ from dataclasses import dataclass, fields as dataclass_fields, is_dataclass
 import json
 import os
 from pathlib import Path
+import threading
 from typing import Any, Callable
 
 from reiji_maigo.core.contracts import LOCKED_DOMAINS, SourceSpan
@@ -88,7 +89,7 @@ class ReijiShinobuPlugin:
         engine: ReijiMemoryEngine | None = None,
         runner: SwarmModelRunner | None = None,
         coordinator: SwarmCoordinator | None = None,
-        async_scribe: bool = False,
+        async_scribe: bool | None = None,
         debounce_sec: float = 2.0,
         load_plugins: bool = True,
         prefer_global_home: bool = False,
@@ -102,10 +103,17 @@ class ReijiShinobuPlugin:
         self._runner: SwarmModelRunner | None = runner
         self._coordinator: SwarmCoordinator | None = coordinator
         self._owns_coordinator: bool = coordinator is None
-        self._async_scribe: bool = bool(async_scribe)
+        self._async_scribe: bool = (
+            (runner is None and coordinator is None)
+            if async_scribe is None
+            else bool(async_scribe)
+        )
         self._debounce_sec: float = float(debounce_sec)
         self._load_plugins: bool = bool(load_plugins)
         self._prefer_global_home: bool = bool(prefer_global_home)
+        self._bg_lock = threading.Lock()
+        self._bg_threads: list[threading.Thread] = []
+        self._closed: bool = False
 
     def get_engine(self, kernel: Any = None) -> ReijiMemoryEngine:
         """Lazily initialize or return the bound ReijiMemoryEngine."""
@@ -156,8 +164,45 @@ class ReijiShinobuPlugin:
             self._owns_coordinator = True
         return self._coordinator
 
+    def _spawn_archive_curate(
+        self,
+        coordinator: SwarmCoordinator,
+        *,
+        now_iso: str | None = None,
+    ) -> dict[str, Any] | None:
+        if not coordinator.is_configured:
+            return None
+
+        def _run_archive_curate() -> None:
+            try:
+                coordinator.auto_curate(force=True, now_iso=now_iso)
+            except Exception:
+                pass
+
+        with self._bg_lock:
+            if self._closed:
+                return None
+            self._bg_threads = [t for t in self._bg_threads if t.is_alive()]
+            worker = threading.Thread(
+                target=_run_archive_curate,
+                name="reiji-episode-archive-curate",
+                daemon=True,
+            )
+            self._bg_threads.append(worker)
+            worker.start()
+
+        return {"scheduled": True, "mode": "background"}
+
     def close(self) -> None:
         """Close managed coordinator and engine if owned by this plugin."""
+        with self._bg_lock:
+            self._closed = True
+            pending_threads = list(self._bg_threads)
+            self._bg_threads.clear()
+        current = threading.current_thread()
+        for thread in pending_threads:
+            if thread is not current and thread.is_alive():
+                thread.join(timeout=5.0)
         if self._coordinator is not None and self._owns_coordinator:
             self._coordinator.close()
             self._coordinator = None
@@ -834,13 +879,126 @@ class ReijiShinobuPlugin:
             except SwarmRunnerError:
                 return None
 
+        def _on_episode_archived(payload: Any = None, **kwargs: Any) -> Any:
+            data = _extract_data(payload, kwargs)
+            now_iso = data.get("now_iso")
+            resolved_now = now_iso if isinstance(now_iso, str) and now_iso.strip() else None
+            return self._spawn_archive_curate(coordinator, now_iso=resolved_now)
+
+        def _on_fact_upserted(payload: Any = None, **kwargs: Any) -> int | None:
+            data = _extract_data(payload, kwargs)
+            raw_key = data.get("key")
+            raw_value = data.get("value")
+            if raw_key is None or raw_value is None:
+                return None
+            key_str = str(raw_key).strip()
+            val_str = str(raw_value).strip()
+            if not key_str or not val_str:
+                return None
+            raw_ep = data.get("episode_id")
+            episode_id = (
+                raw_ep.strip()
+                if isinstance(raw_ep, str) and raw_ep.strip()
+                else "shinobu:facts"
+            )
+            record_turn = bool(data.get("record_turn", True))
+            return coordinator.on_turn_completed(
+                episode_id,
+                "user",
+                f"{key_str}: {val_str}",
+                record_turn=record_turn,
+                origin_trust="user_verified",
+            )
+
+        def _on_memory_search(payload: Any = None, **kwargs: Any) -> list[dict[str, Any]]:
+            data = _extract_data(payload, kwargs)
+            raw_query = data.get("query")
+            if not isinstance(raw_query, str) or not raw_query.strip():
+                return []
+            raw_limit = data.get("limit", data.get("top_k", 5))
+            try:
+                limit = int(raw_limit)
+            except (TypeError, ValueError):
+                limit = 5
+            if limit <= 0:
+                return []
+            domain = data.get("domain")
+            if not isinstance(domain, str) or not domain.strip():
+                domain = None
+            try:
+                hits = engine.hybrid_recall(
+                    raw_query.strip(),
+                    domain=domain,
+                    top_k=limit,
+                )
+            except Exception:
+                return []
+
+            import json
+
+            results: list[dict[str, Any]] = []
+            for item in hits:
+                card = item.get("card") if isinstance(item, Mapping) else getattr(item, "card", None)
+                src = card if card is not None else item
+                if isinstance(src, Mapping):
+                    c_id = src.get("card_id") or src.get("id") or ""
+                    dom = src.get("domain") or "general"
+                    title = src.get("title") or ""
+                    summary = src.get("summary") or src.get("content") or ""
+                    state = src.get("state")
+                else:
+                    c_id = getattr(src, "card_id", None) or getattr(src, "id", None) or ""
+                    dom = getattr(src, "domain", None) or "general"
+                    title = getattr(src, "title", None) or ""
+                    summary = getattr(src, "summary", None) or getattr(src, "content", None) or ""
+                    state = getattr(src, "state", None)
+                summary_text = str(summary).strip() if summary is not None else ""
+                if not summary_text and state:
+                    if isinstance(state, Mapping):
+                        state_summary = state.get("summary")
+                        if state_summary is not None and str(state_summary).strip():
+                            summary_text = str(state_summary).strip()
+                        elif state:
+                            summary_text = json.dumps(
+                                dict(state),
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                                sort_keys=True,
+                                default=str,
+                            )[:180]
+                    elif isinstance(state, str):
+                        summary_text = state.strip()[:180]
+                    else:
+                        summary_text = json.dumps(
+                            state,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                            default=str,
+                        )[:180]
+                if not c_id:
+                    c_id = (
+                        (item.get("card_id") or item.get("id") or "")
+                        if isinstance(item, Mapping)
+                        else (getattr(item, "card_id", None) or getattr(item, "id", None) or "")
+                    )
+                results.append(
+                    {
+                        "source": "reiji_card",
+                        "id": str(c_id),
+                        "content": f"[{dom}] {title}: {summary_text}",
+                    }
+                )
+            return results
+
         hook_bindings = (
             ("reiji.turn.recorded", _on_turn_recorded),
             ("reiji.session.start", _on_session_start),
             ("before_turn", _on_before_turn),
             ("done", _on_done),
             ("episode_consolidated", _on_episode_consolidated),
-            ("episode_archived", _on_episode_consolidated),
+            ("episode_archived", _on_episode_archived),
+            ("fact_upserted", _on_fact_upserted),
+            ("memory_search", _on_memory_search),
         )
 
         registrations: list[Any] = []
@@ -937,7 +1095,7 @@ def create_plugin(
     engine: ReijiMemoryEngine | None = None,
     runner: SwarmModelRunner | None = None,
     coordinator: SwarmCoordinator | None = None,
-    async_scribe: bool = False,
+    async_scribe: bool | None = None,
     debounce_sec: float = 2.0,
     load_plugins: bool = True,
     prefer_global_home: bool = False,

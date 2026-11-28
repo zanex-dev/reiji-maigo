@@ -432,6 +432,341 @@ class TestShinobuSwarmBridge(unittest.TestCase):
                 finally:
                     plugin.close()
 
+    def test_create_plugin_default_async_scribe_tri_state(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            configured_env = {
+                **os.environ,
+                "REIJI_MAIGO_HOME": str(Path(tmp) / "ep_home"),
+                "REIJI_MAIGO_DISABLE_PLUGINS": "1",
+                ENV_FLASH_BASE_URL: "http://127.0.0.1:1/v1",
+                ENV_FLASH_API_KEY: "test-flash-key",
+            }
+            with mock.patch.dict(os.environ, configured_env, clear=True):
+                # True zero-arg entry_point style with configured env: defaults to async_scribe=True
+                plugin = create_plugin()
+                try:
+                    self.assertTrue(plugin._async_scribe)
+                    coord = plugin.get_coordinator()
+                    self.assertTrue(coord.is_configured)
+                    self.assertIsNotNone(coord.async_worker)
+
+                    bus = _FakeHookBus()
+                    plugin.register_hooks(bus)
+                    t0 = time.monotonic()
+                    done_res = bus.emit(
+                        "done",
+                        {
+                            "episode_id": "ep_async_default",
+                            "user_message": "Remember port 8787",
+                            "assistant_message": "Noted.",
+                        },
+                    )
+                    self.assertLess(time.monotonic() - t0, 0.2)
+                    self.assertEqual(len(done_res[0]["turn_ids"]), 2)
+                    self.assertIsNone(done_res[0]["scribe_report"])
+                finally:
+                    plugin.close()
+
+            # Explicit runner without async_scribe: defaults to sync (False)
+            runner = _make_tri_worker_runner()
+            sync_plugin = create_plugin(home=Path(tmp) / "sync_home", runner=runner)
+            try:
+                self.assertFalse(sync_plugin._async_scribe)
+                self.assertIsNone(sync_plugin.get_coordinator().async_worker)
+            finally:
+                sync_plugin.close()
+
+            # Explicit async_scribe=True overrides runner presence
+            async_plugin = create_plugin(
+                home=Path(tmp) / "explicit_async_home",
+                runner=runner,
+                async_scribe=True,
+                debounce_sec=0.05,
+            )
+            try:
+                self.assertTrue(async_plugin._async_scribe)
+                self.assertIsNotNone(async_plugin.get_coordinator().async_worker)
+            finally:
+                async_plugin.close()
+
+    def test_episode_archived_non_blocking_and_drained_on_close(self) -> None:
+        import threading
+        import time
+
+        runner = _make_tri_worker_runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            reiji_home = Path(tmp) / "reiji_home"
+            plugin = create_plugin(home=reiji_home, runner=runner)
+            bus = _FakeHookBus()
+            plugin.register_hooks(bus)
+
+            # Seed digested turns so archivist has work to archive
+            bus.emit(
+                "done",
+                {
+                    "episode_id": "ep_arch",
+                    "user_message": "Configure SwarmCoordinator on port 8787.",
+                    "assistant_message": "Configured.",
+                },
+            )
+
+            coordinator = plugin.get_coordinator()
+            orig_auto_curate = coordinator.auto_curate
+            started = threading.Event()
+            release = threading.Event()
+            finished = threading.Event()
+            captured_kwargs: dict[str, object] = {}
+
+            def _wrapped_auto_curate(*, force: bool = False, now_iso: str | None = None):
+                captured_kwargs["force"] = force
+                captured_kwargs["now_iso"] = now_iso
+                started.set()
+                release.wait(timeout=2.0)
+                try:
+                    return orig_auto_curate(force=force, now_iso=now_iso)
+                finally:
+                    finished.set()
+
+            coordinator.auto_curate = _wrapped_auto_curate  # type: ignore[method-assign]
+
+            t0 = time.monotonic()
+            res = bus.emit("episode_archived", {"now_iso": "2026-11-28T23:55:00+08:00"})
+            elapsed = time.monotonic() - t0
+
+            self.assertLess(elapsed, 0.25)
+            self.assertEqual(len(res), 1)
+            self.assertTrue(res[0]["scheduled"])
+            self.assertTrue(started.wait(timeout=1.0))
+            self.assertFalse(finished.is_set())
+
+            # Release background curate slightly after close() starts so close() must join()
+            releaser = threading.Timer(0.05, release.set)
+            releaser.start()
+            try:
+                plugin.close()
+            finally:
+                releaser.cancel()
+
+            self.assertTrue(finished.is_set())
+            self.assertEqual(captured_kwargs["force"], True)
+            self.assertEqual(captured_kwargs["now_iso"], "2026-11-28T23:55:00+08:00")
+
+            # Verify archive output was persisted before engine closed
+            verify_plugin = create_plugin(home=reiji_home, runner=runner)
+            try:
+                verify_bus = _FakeHookBus()
+                verify_plugin.register_hooks(verify_bus)
+                search_hits = verify_bus.emit("memory_search", {"query": "8787", "limit": 5})[0]
+                self.assertGreaterEqual(len(search_hits), 1)
+            finally:
+                verify_plugin.close()
+
+    def test_fact_upserted_and_memory_search_hooks_closed_loop(self) -> None:
+        runner = _make_tri_worker_runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = create_plugin(home=Path(tmp) / "reiji_home", runner=runner)
+            try:
+                bus = _FakeHookBus()
+                plugin.register_hooks(bus)
+                self.assertIn("fact_upserted", bus.handlers)
+                self.assertIn("memory_search", bus.handlers)
+                self.assertIn("episode_archived", bus.handlers)
+
+                # Default episode_id falls back to "shinobu:facts"
+                fact_res = bus.emit("fact_upserted", {"key": "gateway_port", "value": "8787"})
+                self.assertEqual(len(fact_res), 1)
+                self.assertIsInstance(fact_res[0], int)
+
+                # Explicit episode_id is preserved
+                fact_res2 = bus.emit(
+                    "fact_upserted",
+                    {"episode_id": "ep_custom_fact", "key": "mode", "value": "strict"},
+                )
+                self.assertEqual(len(fact_res2), 1)
+                self.assertIsInstance(fact_res2[0], int)
+
+                # Invalid/empty payload ignored gracefully
+                self.assertEqual(bus.emit("fact_upserted", {"key": "", "value": "x"}), [None])
+                self.assertEqual(bus.emit("fact_upserted", {"key": "k"}), [None])
+
+                snapshot = plugin.get_engine().pool_snapshot(include_undigested=True)
+                self.assertIn("gateway_port: 8787", snapshot)
+                self.assertIn("shinobu:facts", snapshot)
+
+                # Digest and archive into cards, then query via memory_search hook
+                bus.emit(
+                    "done",
+                    {
+                        "episode_id": "ep_search",
+                        "user_message": "Set up SwarmCoordinator on port 8787.",
+                        "assistant_message": "Done.",
+                    },
+                )
+                bus.emit("episode_consolidated", {})
+
+                search_res = bus.emit("memory_search", {"query": "SwarmCoordinator 8787", "limit": 3})
+                self.assertEqual(len(search_res), 1)
+                hits = search_res[0]
+                self.assertIsInstance(hits, list)
+                self.assertGreaterEqual(len(hits), 1)
+                first = hits[0]
+                self.assertEqual(first["source"], "reiji_card")
+                self.assertTrue(first["id"])
+                self.assertTrue(first["content"].startswith("["))
+                self.assertIn("] ", first["content"])
+                self.assertIn(": ", first["content"])
+
+                # Empty query returns []
+                self.assertEqual(bus.emit("memory_search", {"query": "   ", "limit": 3}), [[]])
+            finally:
+                plugin.close()
+
+    def test_bare_kernel_memory_search_summary_and_revoked_zero_leak(self) -> None:
+        import json
+        import os
+        from unittest import mock
+
+        runner = _make_tri_worker_runner()
+        with mock.patch.dict(os.environ, {"REIJI_MAIGO_DISABLE_PLUGINS": "1"}):
+            with tempfile.TemporaryDirectory() as tmp:
+                plugin = create_plugin(home=Path(tmp) / "reiji_home", runner=runner)
+                try:
+                    bus = _FakeHookBus()
+                    plugin.register_hooks(bus)
+
+                    bus.emit(
+                        "done",
+                        {
+                            "episode_id": "ep_bare_search",
+                            "user_message": "Set up SwarmCoordinator on port 8787.",
+                            "assistant_message": "Done.",
+                        },
+                    )
+                    bus.emit("episode_consolidated", {})
+
+                    search_res = bus.emit(
+                        "memory_search",
+                        {"query": "SwarmCoordinator 8787", "limit": 5},
+                    )
+                    self.assertEqual(len(search_res), 1)
+                    hits = search_res[0]
+                    self.assertGreaterEqual(len(hits), 1)
+                    first = hits[0]
+                    self.assertEqual(first["source"], "reiji_card")
+                    self.assertTrue(first["id"])
+                    self.assertIn(": ", first["content"])
+                    summary_part = first["content"].split(": ", 1)[1].strip()
+                    self.assertTrue(summary_part)
+
+                    # Compact JSON fallback when card.state has no "summary" key (<=180 chars)
+                    engine = plugin.get_engine()
+                    long_state = {"a_port": 8787, "z_detail": "k" * 240}
+                    with engine.db.transaction() as conn:
+                        conn.execute(
+                            """
+                            INSERT INTO memory_cards (
+                                card_id, domain, card_type, title, state_json,
+                                lifecycle_status, valid_from, spans_json, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                "card_compact_json_test",
+                                "infra",
+                                "archived_event",
+                                "CompactStateCard",
+                                json.dumps(long_state),
+                                "active",
+                                "2026-01-01T00:00:00+00:00",
+                                "[]",
+                                "2026-01-01T00:00:00+00:00",
+                                "2026-01-01T00:00:00+00:00",
+                            ),
+                        )
+                    compact_hits = bus.emit(
+                        "memory_search",
+                        {"query": "CompactStateCard", "limit": 3},
+                    )[0]
+                    self.assertEqual(len(compact_hits), 1)
+                    compact_summary = compact_hits[0]["content"].split(": ", 1)[1].strip()
+                    self.assertTrue(compact_summary)
+                    self.assertLessEqual(len(compact_summary), 180)
+                    self.assertIn("8787", compact_summary)
+
+                    # TEPA revoked / superseded cards must never leak via lexical or FTS5 fallback
+                    revoked_turn_id = engine.db.append_turn(
+                        "ep_tepa_revoked",
+                        "user",
+                        "Secret token tepa_revoked_sentinel_9941 must stay revoked.",
+                    )
+                    superseded_turn_id = engine.db.append_turn(
+                        "ep_tepa_superseded",
+                        "user",
+                        "Old token tepa_superseded_sentinel_9942 was superseded.",
+                    )
+                    with engine.db.transaction() as conn:
+                        conn.execute(
+                            """
+                            INSERT INTO memory_cards (
+                                card_id, domain, card_type, title, state_json,
+                                lifecycle_status, valid_from, spans_json, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                "card_tepa_revoked",
+                                "infra",
+                                "archived_event",
+                                "RevokedCard tepa_revoked_sentinel_9941",
+                                json.dumps({"summary": "tepa_revoked_sentinel_9941"}),
+                                "revoked",
+                                "2026-01-01T00:00:00+00:00",
+                                json.dumps([{"episode_id": "ep_tepa_revoked", "turn_start": revoked_turn_id, "turn_end": revoked_turn_id}]),
+                                "2026-01-01T00:00:00+00:00",
+                                "2026-01-01T00:00:00+00:00",
+                            ),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO memory_cards (
+                                card_id, domain, card_type, title, state_json,
+                                lifecycle_status, valid_from, spans_json, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                "card_tepa_superseded",
+                                "infra",
+                                "archived_event",
+                                "SupersededCard tepa_superseded_sentinel_9942",
+                                json.dumps({"summary": "tepa_superseded_sentinel_9942"}),
+                                "superseded",
+                                "2026-01-01T00:00:00+00:00",
+                                json.dumps([{"episode_id": "ep_tepa_superseded", "turn_start": superseded_turn_id, "turn_end": superseded_turn_id}]),
+                                "2026-01-01T00:00:00+00:00",
+                                "2026-01-01T00:00:00+00:00",
+                            ),
+                        )
+                        conn.execute(
+                            "UPDATE memory_cards SET lifecycle_status = 'revoked' WHERE card_id = ?",
+                            (first["id"],),
+                        )
+
+                    self.assertEqual(
+                        bus.emit("memory_search", {"query": "tepa_revoked_sentinel_9941", "limit": 5})[0],
+                        [],
+                    )
+                    self.assertEqual(
+                        bus.emit("memory_search", {"query": "tepa_superseded_sentinel_9942", "limit": 5})[0],
+                        [],
+                    )
+                    post_revoke_hits = bus.emit(
+                        "memory_search",
+                        {"query": "SwarmCoordinator 8787", "limit": 5},
+                    )[0]
+                    self.assertNotIn(first["id"], [h["id"] for h in post_revoke_hits])
+                finally:
+                    plugin.close()
+
 
 if __name__ == "__main__":
     unittest.main()

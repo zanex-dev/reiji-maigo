@@ -383,7 +383,9 @@ class TestRoiLedgerPlugin(unittest.TestCase):
         engine.hybrid_recall("roi_hybrid_b", domain="proj", query_tags=["roi_hybrid_b"])
         self.assertEqual(float(ledger.summary()["gross_saved_usd"]), saved_usd_b)
 
-        # Card backed by real raw_turns credits (raw_chars // 4 - state_tokens) > floor 180.
+        # Card backed by real raw_turns credits (estimate_tokens(raw) - estimate_tokens(state)) > floor 180.
+        from reiji_maigo.pool.active_pool import estimate_tokens
+
         turn_id = engine.db.append_turn("ep-raw", "user", "x" * 2_000)
         card_c = engine.cards.create_card(
             "proj",
@@ -398,7 +400,10 @@ class TestRoiLedgerPlugin(unittest.TestCase):
         summary_after_c = ledger.summary()
         saved_usd_c = float(summary_after_c["gross_saved_usd"])
         self.assertGreater(saved_usd_c - saved_usd_b, saved_usd_a)
-        self.assertEqual(summary_after_c["tokens"]["saved_flagship_tokens"], 360 + 496)
+        expected_c_saved = estimate_tokens("x" * 2_000) - estimate_tokens(
+            json.dumps(card_c.state, ensure_ascii=False)
+        )
+        self.assertEqual(summary_after_c["tokens"]["saved_flagship_tokens"], 360 + expected_c_saved)
 
     def test_clean_room_boundaries(self) -> None:
         plugins_dir = Path(__file__).resolve().parent.parent / "reiji_maigo" / "plugins"

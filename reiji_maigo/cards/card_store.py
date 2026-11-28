@@ -757,8 +757,9 @@ class CardStore:
         *,
         limit: int = 2,
         pad: int = 3,
+        enqueue_backfill: bool = True,
     ) -> list[dict[str, Any]]:
-        """Level-3 page-fault recall: search old raw turns via FTS5 and enqueue self-healing backfills."""
+        """Level-3 page-fault recall: search old raw turns via FTS5 and optionally enqueue self-healing backfills."""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
             raise ValueError("limit must be a non-negative int")
         if isinstance(pad, bool) or not isinstance(pad, int) or pad < 0:
@@ -793,33 +794,35 @@ class CardStore:
                 turn_end=turn_end,
             )
 
-            with self._db.transaction() as conn:
-                existing = conn.execute(
-                    """
-                    SELECT backfill_id FROM pending_backfills
-                    WHERE episode_id = ? AND turn_start = ? AND turn_end = ? AND status = 'pending'
-                    ORDER BY backfill_id ASC
-                    LIMIT 1
-                    """,
-                    (episode_id, turn_start, turn_end),
-                ).fetchone()
-                if existing is not None:
-                    backfill_id = int(existing["backfill_id"])
-                    conn.execute(
-                        "UPDATE pending_backfills SET reason = ?, updated_at = ? WHERE backfill_id = ?",
-                        (reason, now, backfill_id),
-                    )
-                else:
-                    cur = conn.execute(
+            backfill_id: int | None = None
+            if enqueue_backfill:
+                with self._db.transaction() as conn:
+                    existing = conn.execute(
                         """
-                        INSERT INTO pending_backfills (
-                            episode_id, turn_start, turn_end, reason, status, attempts, created_at, updated_at
-                        )
-                        VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+                        SELECT backfill_id FROM pending_backfills
+                        WHERE episode_id = ? AND turn_start = ? AND turn_end = ? AND status = 'pending'
+                        ORDER BY backfill_id ASC
+                        LIMIT 1
                         """,
-                        (episode_id, turn_start, turn_end, reason, now, now),
-                    )
-                    backfill_id = int(cur.lastrowid)
+                        (episode_id, turn_start, turn_end),
+                    ).fetchone()
+                    if existing is not None:
+                        backfill_id = int(existing["backfill_id"])
+                        conn.execute(
+                            "UPDATE pending_backfills SET reason = ?, updated_at = ? WHERE backfill_id = ?",
+                            (reason, now, backfill_id),
+                        )
+                    else:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO pending_backfills (
+                                episode_id, turn_start, turn_end, reason, status, attempts, created_at, updated_at
+                            )
+                            VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+                            """,
+                            (episode_id, turn_start, turn_end, reason, now, now),
+                        )
+                        backfill_id = int(cur.lastrowid)
 
             results.append(
                 {

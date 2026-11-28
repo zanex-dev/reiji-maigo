@@ -386,6 +386,7 @@ class ArchivistAgent:
             "llm_calls": 0,
             "prompt_tokens": 0,
             "completion_tokens": 0,
+            "cached_l0_tokens": 0,
             "prefix_sha256": None,
         }
 
@@ -458,6 +459,7 @@ class ArchivistAgent:
                 "llm_calls": metrics["llm_calls"],
                 "prompt_tokens": metrics["prompt_tokens"],
                 "completion_tokens": metrics["completion_tokens"],
+                "cached_l0_tokens": metrics["cached_l0_tokens"],
                 "prefix_sha256": metrics["prefix_sha256"],
                 "elapsed_ms": elapsed_ms,
             },
@@ -493,6 +495,7 @@ class ArchivistAgent:
         metrics["llm_calls"] += 1
         metrics["prompt_tokens"] += result.prompt_tokens
         metrics["completion_tokens"] += result.completion_tokens
+        metrics["cached_l0_tokens"] += result.cached_l0_tokens
         metrics["prefix_sha256"] = result.prefix_sha256
         return result
 

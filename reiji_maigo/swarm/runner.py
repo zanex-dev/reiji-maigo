@@ -49,6 +49,7 @@ class SwarmCallResult:
     completion_tokens: int
     elapsed_ms: int
     prefix_sha256: str
+    cached_l0_tokens: int = 0
 
 
 @runtime_checkable
@@ -193,19 +194,36 @@ def _extract_message_content(payload: Mapping[str, Any]) -> str:
     raise SwarmRunnerError("Response message missing textual 'content'")
 
 
-def _extract_usage_tokens(payload: Mapping[str, Any]) -> tuple[int, int]:
+def _extract_usage_tokens(payload: Mapping[str, Any]) -> tuple[int, int, int]:
     usage = payload.get("usage")
     if not isinstance(usage, Mapping):
-        return 0, 0
+        return 0, 0, 0
     prompt_raw = usage.get("prompt_tokens", 0)
     completion_raw = usage.get("completion_tokens", 0)
-    prompt_tokens = int(prompt_raw) if isinstance(prompt_raw, int) and not isinstance(prompt_raw, bool) else 0
-    completion_tokens = (
+    prompt_tokens = max(
+        0,
+        int(prompt_raw) if isinstance(prompt_raw, int) and not isinstance(prompt_raw, bool) else 0,
+    )
+    completion_tokens = max(
+        0,
         int(completion_raw)
         if isinstance(completion_raw, int) and not isinstance(completion_raw, bool)
-        else 0
+        else 0,
     )
-    return max(0, prompt_tokens), max(0, completion_tokens)
+    cached_candidates: list[Any] = []
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, Mapping):
+        cached_candidates.append(details.get("cached_tokens"))
+    cached_candidates.append(usage.get("cached_tokens"))
+    cached_candidates.append(usage.get("cache_read_input_tokens"))
+
+    cached_tokens = 0
+    for cached_raw in cached_candidates:
+        if isinstance(cached_raw, int) and not isinstance(cached_raw, bool):
+            cached_tokens = int(cached_raw)
+            break
+    cached_tokens = min(prompt_tokens, max(0, cached_tokens))
+    return prompt_tokens, completion_tokens, cached_tokens
 
 
 class HttpFlashRunner:
@@ -326,7 +344,7 @@ class HttpFlashRunner:
 
         raw_text = _extract_message_content(response_obj)
         data = extract_json_object(raw_text)
-        prompt_tokens, completion_tokens = _extract_usage_tokens(response_obj)
+        prompt_tokens, completion_tokens, cached_l0_tokens = _extract_usage_tokens(response_obj)
 
         return SwarmCallResult(
             data=data,
@@ -335,6 +353,7 @@ class HttpFlashRunner:
             completion_tokens=completion_tokens,
             elapsed_ms=elapsed_ms,
             prefix_sha256=prefix_sha256,
+            cached_l0_tokens=cached_l0_tokens,
         )
 
 
@@ -429,6 +448,7 @@ class CallableFlashRunner:
                 completion_tokens=result.completion_tokens,
                 elapsed_ms=result.elapsed_ms,
                 prefix_sha256=prefix_sha256,
+                cached_l0_tokens=result.cached_l0_tokens,
             )
 
         if isinstance(result, dict):

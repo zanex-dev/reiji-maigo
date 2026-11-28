@@ -51,6 +51,21 @@ class TokenizerTests(unittest.TestCase):
         safe = build_fts_query('foo"bar OR NOT (baz*) ^near:1')
         self.assertEqual(safe, '"foo" AND "bar" AND "or" AND "not" AND "baz" AND "near" AND "1"')
 
+    def test_tokenize_include_unigrams_appends_deduped_single_chars(self) -> None:
+        # Default behavior stays bigram-only so callers/rerankers remain untouched.
+        self.assertEqual(tokenize_for_fts("配额问题"), "配额 额问 问题")
+        # include_unigrams=True appends deduped single CJK chars at the end without breaking bigrams.
+        self.assertEqual(tokenize_for_fts("忍野忍", include_unigrams=True), "忍野 野忍 忍 野")
+        self.assertEqual(
+            tokenize_for_fts("配额问题", include_unigrams=True),
+            "配额 额问 问题 配 额 问 题",
+        )
+        self.assertEqual(tokenize_for_fts("猫 猫咪", include_unigrams=True), "猫 猫咪 咪")
+        self.assertEqual(
+            tokenize_for_fts("零时 SQLite_WAL 配额", include_unigrams=True),
+            "零时 sqlite_wal 配额 零 时 配 额",
+        )
+
 
 class ReijiDatabaseTests(unittest.TestCase):
     def test_wal_pragmas_and_full_schema_on_file_db(self) -> None:
@@ -151,6 +166,58 @@ class ReijiDatabaseTests(unittest.TestCase):
             self.assertEqual(db.search_turns_fts('OR NOT "" () * ^ :'), [])
             self.assertEqual(db.search_turns_fts("   "), [])
 
+    def test_single_cjk_search_inside_compound_words_and_legacy_like_fallback(self) -> None:
+        with ReijiDatabase(":memory:") as db:
+            # New writes index unigrams inside FTS5 without breaking multi-char phrase matching.
+            t_new = db.append_turn("ep-new", "user", "忍野忍正在排查配额超限问题")
+            t_split = db.append_turn("ep-split", "user", "配额在这里，但超限在后面")
+
+            hit_single = db.search_turns_fts("忍", limit=10)
+            self.assertEqual([h["turn_id"] for h in hit_single], [t_new])
+
+            hit_middle = db.search_turns_fts("野", limit=10)
+            self.assertEqual([h["turn_id"] for h in hit_middle], [t_new])
+
+            # Multi-char contiguous phrase still matches exact adjacency only.
+            hit_phrase = db.search_turns_fts("配额超限", limit=10)
+            self.assertEqual([h["turn_id"] for h in hit_phrase], [t_new])
+            self.assertNotIn(t_split, [h["turn_id"] for h in hit_phrase])
+
+        # Legacy DB simulation: raw_turns_fts has bigram-only tokens (no unigrams).
+        with ReijiDatabase(":memory:") as legacy_db:
+            with legacy_db.transaction() as conn:
+                legacy_rows = [
+                    ("ep-leg-1", "user", "旧库忍野忍记录 foo_bar 模块"),
+                    ("ep-leg-2", "user", "旧库忍野忍记录 fooXbar 模块"),
+                ]
+                legacy_ids: list[int] = []
+                for ep, role, content in legacy_rows:
+                    cur = conn.execute(
+                        "INSERT INTO raw_turns (episode_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+                        (ep, role, content, "2026-01-01T00:00:00Z"),
+                    )
+                    tid = int(cur.lastrowid)
+                    legacy_ids.append(tid)
+                    conn.execute(
+                        "INSERT INTO raw_turns_fts (rowid, tokenized_content) VALUES (?, ?)",
+                        (tid, tokenize_for_fts(content, include_unigrams=False)),
+                    )
+
+            # Single CJK query falls back to parameterized LIKE and hits legacy rows.
+            leg_hits = legacy_db.search_turns_fts("忍", limit=10)
+            self.assertEqual([h["turn_id"] for h in leg_hits], [legacy_ids[1], legacy_ids[0]])
+
+            # exclude_episode works on the LIKE fallback path.
+            leg_excl = legacy_db.search_turns_fts("忍", limit=10, exclude_episode="ep-leg-2")
+            self.assertEqual([h["turn_id"] for h in leg_excl], [legacy_ids[0]])
+
+            # Underscore in identifier is escaped so foo_bar does not match fooXbar.
+            leg_escaped = legacy_db.search_turns_fts("忍 foo_bar", limit=10)
+            self.assertEqual([h["turn_id"] for h in leg_escaped], [legacy_ids[0]])
+
+            # Non-single-CJK misses stay empty without LIKE scan.
+            self.assertEqual(legacy_db.search_turns_fts("不存在的词", limit=10), [])
+
     def test_read_span_padding_isolation_and_hard_cap(self) -> None:
         with ReijiDatabase(":memory:") as db:
             ep1_ids: list[int] = []
@@ -197,6 +264,22 @@ class ReijiDatabaseTests(unittest.TestCase):
             self.assertEqual(db.get_watermark("card_digested"), 0)
             other_batch = db.get_undigested_turns(watermark_key="card_digested", limit=3)
             self.assertEqual([r["turn_id"] for r in other_batch], ids[:3])
+
+            # get_recent_undigested_turns fetches the latest N turns in ASC order,
+            # while get_undigested_turns preserves oldest-first ASC order for Scribe.
+            more_ids = ids + [db.append_turn("ep-w", "user", f"msg-{i}") for i in range(15, 25)]
+            oldest_12 = db.get_undigested_turns(watermark_key="card_digested", limit=12)
+            recent_12 = db.get_recent_undigested_turns(watermark_key="card_digested", limit=12)
+            self.assertEqual([r["turn_id"] for r in oldest_12], more_ids[:12])
+            self.assertEqual([r["turn_id"] for r in recent_12], more_ids[-12:])
+
+            # Respects watermark when fewer than limit turns remain.
+            db.set_watermark("pool_digested", more_ids[20])
+            tail_after_wm = db.get_recent_undigested_turns(watermark_key="pool_digested", limit=12)
+            self.assertEqual([r["turn_id"] for r in tail_after_wm], more_ids[21:])
+            self.assertEqual(db.get_recent_undigested_turns(watermark_key="pool_digested", limit=0), [])
+            with self.assertRaises(ValueError):
+                db.get_recent_undigested_turns(watermark_key="pool_digested", limit=-1)
 
     def test_thread_safe_concurrent_writes_and_searches(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

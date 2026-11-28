@@ -602,7 +602,7 @@ class ActivePool:
         )[: self._max_events]
 
         undigested = (
-            self._db.get_undigested_turns(watermark_key="pool_digested", limit=12)
+            self._db.get_recent_undigested_turns(watermark_key="pool_digested", limit=12)
             if include_undigested
             else []
         )

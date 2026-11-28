@@ -308,8 +308,10 @@ class TestScribeAgent(unittest.TestCase):
         self.assertEqual(self.caps.get_watermark("pool_digested"), 0)
 
         # 3. Out-of-bounds episode_id, negative/huge/inverted turn_ids get clamped strictly
-        def hallucinating_model(system: str, prompt: str) -> dict[str, Any]:
-            return {
+        def hallucinating_model(system: str, prompt: str) -> Any:
+            from reiji_maigo.swarm.runner import SwarmCallResult
+
+            payload = {
                 "skipped_banter": 0,
                 "operations": [
                     {
@@ -338,6 +340,15 @@ class TestScribeAgent(unittest.TestCase):
                     },
                 ],
             }
+            return SwarmCallResult(
+                data=payload,
+                raw_text=json.dumps(payload, ensure_ascii=False),
+                prompt_tokens=500,
+                completion_tokens=90,
+                elapsed_ms=11,
+                prefix_sha256="override-me",
+                cached_l0_tokens=360,
+            )
 
         scribe = ScribeAgent(self.caps, CallableFlashRunner(hallucinating_model))
         rep = scribe.digest_once(now_iso="2026-11-27T14:00:00+00:00")
@@ -360,6 +371,46 @@ class TestScribeAgent(unittest.TestCase):
 
         telemetry = list_swarm_telemetry(self.engine.db, role="scribe")
         self.assertGreaterEqual(telemetry[0]["metrics"]["clamped_spans"], 2)
+        self.assertEqual(telemetry[0]["metrics"]["cached_l0_tokens"], 360)
+
+    def test_scribe_clips_oversized_turn_content_preserving_head_and_tail(self) -> None:
+        from reiji_maigo.swarm.scribe import _BatchBounds, _clip_turn_content, _format_user_payload
+
+        short_text = "A" * 2400
+        self.assertEqual(_clip_turn_content(short_text), short_text)
+
+        head_part = "H" * 1600
+        middle_part = "M" * 7700
+        tail_part = "T" * 700
+        oversized = head_part + middle_part + tail_part
+        self.assertEqual(len(oversized), 10000)
+
+        clipped = _clip_turn_content(oversized)
+        self.assertLessEqual(len(clipped), 2400)
+        self.assertEqual(clipped, f"{head_part}\n...[truncated]...\n{tail_part}")
+
+        raw_turn = {
+            "episode_id": "ep_clip",
+            "turn_id": 1,
+            "role": "user",
+            "content": oversized,
+        }
+        payload_str = _format_user_payload(
+            pool_snapshot="{}",
+            turns=[raw_turn],
+            bounds=_BatchBounds(
+                episode_ranges={"ep_clip": (1, 1)},
+                max_turn_id=1,
+                ordered_episodes=("ep_clip",),
+                turn_to_episode={1: "ep_clip"},
+            ),
+        )
+        parsed = json.loads(payload_str)
+        sent_content = parsed["undigested_turns"][0]["content"]
+        self.assertEqual(sent_content, clipped)
+        self.assertLessEqual(len(sent_content), 2400)
+        # Ensure original turn record is never mutated in place
+        self.assertEqual(len(raw_turn["content"]), 10000)
 
 
 class TestAsyncScribeWorker(unittest.TestCase):

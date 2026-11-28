@@ -651,11 +651,16 @@ class ReijiMcpServer:
         for spec in self._plugin.build_tools():
             name = str(spec.name)
             meta = overrides.get(name, {})
+            handler = (
+                self._handle_recall_cards_readonly
+                if self._read_only and name == "reiji_recall_cards"
+                else spec.handler
+            )
             entries[name] = _McpToolEntry(
                 name=name,
                 description=str(meta.get("description") or spec.description),
                 input_schema=_normalize_input_schema(meta.get("input_schema") or spec.parameters),
-                handler=spec.handler,
+                handler=handler,
                 annotations=meta.get("annotations"),
             )
 
@@ -722,6 +727,46 @@ class ReijiMcpServer:
         self._tools = entries
         return entries
 
+    def _handle_recall_cards_readonly(
+        self,
+        *,
+        query_tags: list[str] | None = None,
+        domain: str | None = None,
+        query: str | None = None,
+        min_tag_hits: int = 1,
+        top_k: int = 3,
+        fallback_level3: bool = True,
+        pad: int = 3,
+    ) -> str:
+        engine = self.engine
+        cards = (
+            engine.recall_cards(
+                domain,
+                query_tags or [],
+                min_tag_hits=int(min_tag_hits),
+                top_k=int(top_k),
+                record_saving=False,
+            )
+            if query_tags
+            else []
+        )
+        deep_hits: list[dict[str, Any]] = []
+        if not cards and fallback_level3 and query:
+            deep_hits = engine.deep_slice(
+                query,
+                limit=int(top_k),
+                pad=int(pad),
+                enqueue_backfill=False,
+            )
+        return json.dumps(
+            {
+                "ok": True,
+                "cards": [c.to_dict() for c in cards],
+                "deep_hits": deep_hits,
+            },
+            ensure_ascii=False,
+        )
+
     def _handle_hybrid_recall(
         self,
         *,
@@ -760,40 +805,56 @@ class ReijiMcpServer:
                 pad=safe_pad,
                 include_deep_slice=bool(include_deep_slice),
             )
+            emit_target: Any = raw_result
             if isinstance(raw_result, str):
                 try:
                     parsed = json.loads(raw_result)
                     if isinstance(parsed, Mapping):
-                        payload = dict(parsed)
+                        emit_target = parsed
+                        payload: dict[str, Any] = dict(parsed)
                         payload.setdefault("ok", True)
                         payload.setdefault("mode", "reranker_plugin")
-                        return json.dumps(payload, ensure_ascii=False)
+                    else:
+                        payload = {
+                            "ok": True,
+                            "mode": "reranker_plugin",
+                            "query": query_text,
+                            "text": raw_result,
+                        }
                 except ValueError:
-                    pass
-                return json.dumps(
-                    {
+                    payload = {
                         "ok": True,
                         "mode": "reranker_plugin",
                         "query": query_text,
                         "text": raw_result,
-                    },
-                    ensure_ascii=False,
-                )
-            if isinstance(raw_result, Mapping):
+                    }
+            elif isinstance(raw_result, Mapping):
                 payload = _serialize_item(raw_result)
                 payload.setdefault("ok", True)
                 payload.setdefault("mode", "reranker_plugin")
                 payload.setdefault("query", query_text)
-                return json.dumps(payload, ensure_ascii=False)
-            return json.dumps(
-                {
+            else:
+                payload = {
                     "ok": True,
                     "mode": "reranker_plugin",
                     "query": query_text,
                     "results": _serialize_item(raw_result),
-                },
-                ensure_ascii=False,
-            )
+                }
+
+            if not self._read_only:
+                emit_fn = getattr(engine, "_emit_recall_saving", None)
+                if callable(emit_fn):
+                    emit_fn(emit_target, source="hybrid_recall")
+
+            if include_deep_slice and not payload.get("deep_hits"):
+                payload["deep_hits"] = engine.deep_slice(
+                    query_text,
+                    limit=safe_top_k,
+                    pad=safe_pad,
+                    enqueue_backfill=not self._read_only,
+                )
+
+            return json.dumps(payload, ensure_ascii=False)
 
         # Fallback: Level-1 recall_cards + Level-3 deep_slice
         effective_tags = list(query_tags) if query_tags else _extract_query_tokens(query_text)
@@ -803,13 +864,19 @@ class ReijiMcpServer:
                 effective_tags,
                 min_tag_hits=safe_min_hits,
                 top_k=safe_top_k,
+                record_saving=not self._read_only,
             )
             if effective_tags
             else []
         )
         deep_hits: list[dict[str, Any]] = []
         if include_deep_slice:
-            deep_hits = engine.deep_slice(query_text, limit=safe_top_k, pad=safe_pad)
+            deep_hits = engine.deep_slice(
+                query_text,
+                limit=safe_top_k,
+                pad=safe_pad,
+                enqueue_backfill=not self._read_only,
+            )
 
         return json.dumps(
             {

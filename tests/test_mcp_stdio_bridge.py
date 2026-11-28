@@ -509,6 +509,285 @@ class TestReijiMcpStdioBridge(unittest.TestCase):
         assert snap is not None
         self.assertFalse(snap["result"]["isError"])
 
+    def test_hybrid_recall_reranker_plugin_merges_deep_hits_and_records_roi(self) -> None:
+        from reiji_maigo.pool.active_pool import estimate_tokens
+
+        server = ReijiMcpServer(engine=self.engine)
+        created = server.handle_rpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "reiji_update_pool",
+                    "arguments": {
+                        "action": "create",
+                        "title": "SQLite 中文记忆卡片",
+                        "step": "已启用 WAL 模式",
+                        "span": {"episode_id": "ep_mcp_01", "turn_start": 1, "turn_end": 1},
+                    },
+                },
+            }
+        )
+        assert created is not None
+        event_id = json.loads(created["result"]["content"][0]["text"])["event"]["event_id"]
+
+        state_obj = {"决策": "启用WAL模式"}
+        archived = server.handle_rpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "reiji_update_pool",
+                    "arguments": {
+                        "action": "archive",
+                        "event_id": event_id,
+                        "domain": "proj",
+                        "tags": ["sqlite", "wal"],
+                        "state": state_obj,
+                    },
+                },
+            }
+        )
+        assert archived is not None
+        card_id = json.loads(archived["result"]["content"][0]["text"])["card"]["card_id"]
+
+        zh_evidence = "我们决定在生产环境全面启用异步写入与持久化检查点机制，同时保留完整的对话证据溯源链路以确保可审计性。" * 4
+        actual_card = self.engine.cards.get_card(card_id)
+        assert actual_card is not None
+        state_text = json.dumps(actual_card.state, ensure_ascii=False)
+        expected_saved = estimate_tokens(zh_evidence) - estimate_tokens(state_text)
+        naive_div4_saved = (len(zh_evidence) // 4) - (len(state_text) // 4)
+        self.assertGreater(expected_saved, naive_div4_saved)
+
+        class _PluginReranker:
+            def hybrid_recall(self, *, query: str, domain: str | None = None, top_k: int = 5) -> dict:
+                return {"items": [{"card_id": card_id, "score": 0.98}]}
+
+        roi_events: list[dict] = []
+        orig_emit = self.engine.kernel.hooks.emit
+
+        def _capture_emit(event_name: str, payload: dict) -> list:
+            if event_name == "roi.window_saved":
+                roi_events.append(dict(payload))
+            return orig_emit(event_name, payload)
+
+        with (
+            mock.patch.object(
+                self.engine.kernel,
+                "get_provider",
+                side_effect=lambda role: _PluginReranker() if role == "reranker" else None,
+            ),
+            mock.patch.object(
+                self.engine.cards,
+                "read_evidence_level2",
+                return_value=[{"turns": [{"content": zh_evidence}]}],
+            ),
+            mock.patch.object(self.engine.kernel.hooks, "emit", side_effect=_capture_emit),
+        ):
+            resp = server.handle_rpc_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "reiji_hybrid_recall",
+                        "arguments": {
+                            "query": "sqlite wal",
+                            "domain": "proj",
+                            "top_k": 3,
+                            "include_deep_slice": True,
+                        },
+                    },
+                }
+            )
+            assert resp is not None
+            self.assertFalse(resp["result"]["isError"])
+            data = json.loads(resp["result"]["content"][0]["text"])
+            self.assertEqual(data["mode"], "reranker_plugin")
+            self.assertEqual(data["items"][0]["card_id"], card_id)
+            self.assertGreaterEqual(len(data["deep_hits"]), 1)
+            self.assertIsNotNone(data["deep_hits"][0]["backfill_id"])
+
+            # Verify include_deep_slice=False suppresses deep_hits merge
+            resp_no_deep = server.handle_rpc_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "reiji_hybrid_recall",
+                        "arguments": {
+                            "query": "sqlite wal",
+                            "domain": "proj",
+                            "top_k": 3,
+                            "include_deep_slice": False,
+                        },
+                    },
+                }
+            )
+            assert resp_no_deep is not None
+            data_no_deep = json.loads(resp_no_deep["result"]["content"][0]["text"])
+            self.assertNotIn("deep_hits", data_no_deep)
+
+        self.assertEqual(len(roi_events), 1)
+        self.assertEqual(roi_events[0]["episode_id"], "recall:hybrid_recall")
+        self.assertEqual(roi_events[0]["saved_tokens"], expected_saved)
+        self.assertGreater(roi_events[0]["saved_tokens"], naive_div4_saved)
+
+    def test_read_only_queries_have_zero_sqlite_write_side_effects(self) -> None:
+        # Prepare one archived card using a writable server, then clear credited cache & backfills
+        rw_server = ReijiMcpServer(engine=self.engine, read_only=False)
+        created = rw_server.handle_rpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "reiji_update_pool",
+                    "arguments": {
+                        "action": "create",
+                        "title": "ReadOnly Test Card",
+                        "step": "WAL enabled",
+                        "span": {"episode_id": "ep_mcp_01", "turn_start": 1, "turn_end": 1},
+                    },
+                },
+            }
+        )
+        assert created is not None
+        event_id = json.loads(created["result"]["content"][0]["text"])["event"]["event_id"]
+        archived = rw_server.handle_rpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "reiji_update_pool",
+                    "arguments": {
+                        "action": "archive",
+                        "event_id": event_id,
+                        "domain": "proj",
+                        "tags": ["sqlite"],
+                        "state": {"wal": True},
+                    },
+                },
+            }
+        )
+        assert archived is not None
+        card_id = json.loads(archived["result"]["content"][0]["text"])["card"]["card_id"]
+        self.engine._credited_card_ids.clear()
+        self.assertEqual(self.engine.cards.list_pending_backfills(status=None), [])
+
+        ro_server = ReijiMcpServer(engine=self.engine, read_only=True)
+        roi_events: list[dict] = []
+        orig_emit = self.engine.kernel.hooks.emit
+
+        def _capture_emit(event_name: str, payload: dict) -> list:
+            if event_name == "roi.window_saved":
+                roi_events.append(dict(payload))
+            return orig_emit(event_name, payload)
+
+        class _PluginReranker:
+            def hybrid_recall(self, *, query: str, domain: str | None = None, top_k: int = 5) -> dict:
+                return {"items": [{"card_id": card_id, "score": 0.95}]}
+
+        with mock.patch.object(self.engine.kernel.hooks, "emit", side_effect=_capture_emit):
+            # 1. reiji_recall_cards hitting MemoryCard
+            rc_card = ro_server.handle_rpc_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "reiji_recall_cards",
+                        "arguments": {"domain": "proj", "query_tags": ["sqlite"]},
+                    },
+                }
+            )
+            assert rc_card is not None
+            self.assertFalse(rc_card["result"]["isError"])
+            rc_card_data = json.loads(rc_card["result"]["content"][0]["text"])
+            self.assertEqual(len(rc_card_data["cards"]), 1)
+
+            # 2. reiji_recall_cards falling back to Level-3 FTS5 deep_slice
+            rc_l3 = ro_server.handle_rpc_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "reiji_recall_cards",
+                        "arguments": {
+                            "domain": "proj",
+                            "query_tags": ["nonexistent_tag_xyz"],
+                            "query": "sqlite wal",
+                            "fallback_level3": True,
+                        },
+                    },
+                }
+            )
+            assert rc_l3 is not None
+            self.assertFalse(rc_l3["result"]["isError"])
+            rc_l3_data = json.loads(rc_l3["result"]["content"][0]["text"])
+            self.assertGreaterEqual(len(rc_l3_data["deep_hits"]), 1)
+            self.assertIsNone(rc_l3_data["deep_hits"][0]["backfill_id"])
+
+            # 3. reiji_hybrid_recall fallback mode
+            hr_fb = ro_server.handle_rpc_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "reiji_hybrid_recall",
+                        "arguments": {
+                            "query": "sqlite wal",
+                            "domain": "proj",
+                            "query_tags": ["sqlite"],
+                            "include_deep_slice": True,
+                        },
+                    },
+                }
+            )
+            assert hr_fb is not None
+            self.assertFalse(hr_fb["result"]["isError"])
+            hr_fb_data = json.loads(hr_fb["result"]["content"][0]["text"])
+            self.assertEqual(len(hr_fb_data["cards"]), 1)
+            self.assertGreaterEqual(len(hr_fb_data["deep_hits"]), 1)
+            self.assertIsNone(hr_fb_data["deep_hits"][0]["backfill_id"])
+
+            # 4. reiji_hybrid_recall reranker plugin mode
+            with mock.patch.object(
+                self.engine.kernel,
+                "get_provider",
+                side_effect=lambda role: _PluginReranker() if role == "reranker" else None,
+            ):
+                hr_plug = ro_server.handle_rpc_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 13,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "reiji_hybrid_recall",
+                            "arguments": {
+                                "query": "sqlite wal",
+                                "domain": "proj",
+                                "include_deep_slice": True,
+                            },
+                        },
+                    }
+                )
+            assert hr_plug is not None
+            self.assertFalse(hr_plug["result"]["isError"])
+            hr_plug_data = json.loads(hr_plug["result"]["content"][0]["text"])
+            self.assertGreaterEqual(len(hr_plug_data["deep_hits"]), 1)
+            self.assertIsNone(hr_plug_data["deep_hits"][0]["backfill_id"])
+
+        self.assertEqual(roi_events, [])
+        self.assertEqual(len(self.engine._credited_card_ids), 0)
+        self.assertEqual(self.engine.cards.list_pending_backfills(status=None), [])
+
     # ------------------------------------------------------------------
     # Read-Only Resources
     # ------------------------------------------------------------------

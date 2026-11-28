@@ -167,6 +167,7 @@ class TestSwarmRunner(unittest.TestCase):
         self.assertEqual(res.data, {"status": "ok", "hits": 2})
         self.assertEqual(res.prompt_tokens, 123)
         self.assertEqual(res.completion_tokens, 45)
+        self.assertEqual(res.cached_l0_tokens, 0)
         self.assertEqual(res.prefix_sha256, compute_prefix_sha256(prefix))
         self.assertGreaterEqual(res.elapsed_ms, 0)
 
@@ -194,6 +195,72 @@ class TestSwarmRunner(unittest.TestCase):
         )
         v1_runner.run_shadow_json(role="scribe", locked_system_prefix=prefix, user_payload="p2")
         self.assertEqual(captured[-1]["url"], "https://example.invalid/v1/chat/completions")
+
+        # Verify cached_l0_tokens extraction & clamping across usage schemas
+        usage_cases = [
+            (
+                {
+                    "prompt_tokens": 200,
+                    "completion_tokens": 30,
+                    "prompt_tokens_details": {"cached_tokens": 160},
+                },
+                160,
+            ),
+            (
+                {"prompt_tokens": 200, "completion_tokens": 30, "cached_tokens": 140},
+                140,
+            ),
+            (
+                {"prompt_tokens": 100, "completion_tokens": 20, "cache_read_input_tokens": 180},
+                100,
+            ),
+            (
+                {"prompt_tokens": 100, "completion_tokens": 20, "cached_tokens": -10},
+                0,
+            ),
+        ]
+        for usage_payload, expected_cached in usage_cases:
+            def cached_opener(
+                req: Any,
+                timeout: float = 0.0,
+                _usage: dict[str, Any] = usage_payload,
+            ) -> _FakeHTTPResponse:
+                return _FakeHTTPResponse(
+                    {
+                        "choices": [{"message": {"role": "assistant", "content": '{"ok": true}'}}],
+                        "usage": _usage,
+                    }
+                )
+
+            cached_runner = HttpFlashRunner(base_url="https://example.invalid/v1", opener=cached_opener)
+            cached_res = cached_runner.run_shadow_json(
+                role="scribe",
+                locked_system_prefix=prefix,
+                user_payload="cached-check",
+            )
+            self.assertEqual(cached_res.cached_l0_tokens, expected_cached)
+
+        # Verify CallableFlashRunner preserves cached_l0_tokens when normalizing prefix_sha256
+        from reiji_maigo.swarm.runner import CallableFlashRunner
+
+        callable_runner = CallableFlashRunner(
+            lambda _sys, _usr: SwarmCallResult(
+                data={"ok": True},
+                raw_text='{"ok": true}',
+                prompt_tokens=300,
+                completion_tokens=40,
+                elapsed_ms=5,
+                prefix_sha256="stale-prefix",
+                cached_l0_tokens=220,
+            )
+        )
+        callable_res = callable_runner.run_shadow_json(
+            role="scout",
+            locked_system_prefix=prefix,
+            user_payload="preserve-cached",
+        )
+        self.assertEqual(callable_res.prefix_sha256, compute_prefix_sha256(prefix))
+        self.assertEqual(callable_res.cached_l0_tokens, 220)
 
         # HTTP error handling
         def fail_http(req: Any, timeout: float = 0.0) -> Any:

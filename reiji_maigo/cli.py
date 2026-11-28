@@ -1088,8 +1088,24 @@ def build_parser(
     return parser
 
 
+def _configure_safe_stdio() -> None:
+    """Prevent UnicodeEncodeError on non-UTF-8 consoles (e.g. Windows cp936/GBK)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if not callable(reconf):
+            continue
+        encoding = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        errors = (getattr(stream, "errors", "") or "").lower()
+        if encoding not in {"utf-8", "utf8"} or errors == "strict":
+            try:
+                reconf(errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Execute the `reiji` CLI and return a POSIX exit code."""
+    _configure_safe_stdio()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
     # First-pass probe for --home / --db so plugin CLI commands can be discovered safely.

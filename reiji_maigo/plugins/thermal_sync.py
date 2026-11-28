@@ -810,7 +810,7 @@ class ThermalSyncManager:
         ep_id = (
             episode_id.strip()
             if isinstance(episode_id, str) and episode_id.strip()
-            else f"thermal:{target.stem}"
+            else _infer_default_episode_id(target)
         )
 
         turn_ids: list[int] = []
@@ -1043,6 +1043,29 @@ class ThermalSyncPlugin:
 
     def __call__(self, kernel: Any, engine: Any | None = None) -> None:
         self.register(kernel, engine=engine)
+
+
+_GENERIC_TRANSCRIPT_DIRS = frozenset({"logs", ".system_generated"})
+
+
+def _infer_default_episode_id(target: Path) -> str:
+    """Infer a collision-resistant default episode_id for nested transcript paths."""
+    stem = target.stem
+    if stem.lower().startswith("transcript"):
+        saw_generic = False
+        for parent in target.parents:
+            name = parent.name
+            if not name:
+                break
+            if name.lower() in _GENERIC_TRANSCRIPT_DIRS:
+                saw_generic = True
+                continue
+            if saw_generic:
+                cleaned = name.strip()
+                if cleaned:
+                    return f"thermal:{cleaned[:12]}"
+            break
+    return f"thermal:{stem}"
 
 
 def create_plugin() -> ThermalSyncPlugin:

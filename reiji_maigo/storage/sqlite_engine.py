@@ -12,7 +12,11 @@ from typing import Any
 
 from reiji_maigo.core.contracts import SourceSpan
 from reiji_maigo.storage.migrations import apply_schema_migrations
-from reiji_maigo.storage.tokenizer import build_fts_query, tokenize_for_fts
+from reiji_maigo.storage.tokenizer import (
+    build_fts_query,
+    extract_single_cjk_fallback_terms,
+    tokenize_for_fts,
+)
 
 MAX_SPAN_TURNS: int = 40
 
@@ -232,7 +236,7 @@ class ReijiDatabase:
             raise TypeError("content must be a string")
 
         timestamp = _utc_now_iso() if created_at is None else str(created_at)
-        tokenized = tokenize_for_fts(content)
+        tokenized = tokenize_for_fts(content, include_unigrams=True)
 
         with self.transaction() as conn:
             cur = conn.execute(
@@ -353,6 +357,44 @@ class ReijiDatabase:
                 (fts_query, exclude_episode, exclude_episode, limit),
             ).fetchall()
 
+            if not rows:
+                fallback_terms = extract_single_cjk_fallback_terms(query)
+                if fallback_terms:
+                    like_clauses: list[str] = []
+                    like_params: list[Any] = []
+                    for term in fallback_terms:
+                        escaped = (
+                            term.replace("\\", "\\\\")
+                            .replace("%", "\\%")
+                            .replace("_", "\\_")
+                        )
+                        like_clauses.append("LOWER(t.content) LIKE ? ESCAPE '\\'")
+                        like_params.append(f"%{escaped}%")
+                    where_sql = " AND ".join(like_clauses)
+                    fallback_rows = conn.execute(
+                        f"""
+                        SELECT
+                            t.turn_id,
+                            t.episode_id,
+                            t.role,
+                            t.content,
+                            t.created_at
+                        FROM raw_turns AS t
+                        WHERE {where_sql}
+                          AND (? = '' OR t.episode_id != ?)
+                        ORDER BY t.turn_id DESC
+                        LIMIT ?
+                        """,
+                        (*like_params, exclude_episode, exclude_episode, limit),
+                    ).fetchall()
+                    fallback_results: list[dict[str, Any]] = []
+                    for row in fallback_rows:
+                        item = _row_to_turn_dict(row)
+                        item["bm25"] = 0.0
+                        item["score"] = 0.0
+                        fallback_results.append(item)
+                    return fallback_results
+
         results: list[dict[str, Any]] = []
         for row in rows:
             item = _row_to_turn_dict(row)
@@ -425,3 +467,36 @@ class ReijiDatabase:
             ).fetchall()
 
         return [_row_to_turn_dict(r) for r in rows]
+
+    def get_recent_undigested_turns(
+        self,
+        watermark_key: str = "pool_digested",
+        limit: int = 12,
+    ) -> list[dict[str, Any]]:
+        """Fetch the most recent undigested raw turns strictly newer than watermark, returned in ASC order."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError("limit must be a non-negative int")
+        if limit == 0:
+            return []
+        if not isinstance(watermark_key, str) or not watermark_key.strip():
+            raise ValueError("watermark_key must be a non-empty string")
+
+        with self.read_connection() as conn:
+            row = conn.execute(
+                "SELECT turn_id FROM meta_watermarks WHERE key = ?",
+                (watermark_key,),
+            ).fetchone()
+            last_turn_id = int(row["turn_id"]) if row is not None else 0
+
+            rows = conn.execute(
+                """
+                SELECT turn_id, episode_id, role, content, created_at
+                FROM raw_turns
+                WHERE turn_id > ?
+                ORDER BY turn_id DESC
+                LIMIT ?
+                """,
+                (last_turn_id, limit),
+            ).fetchall()
+
+        return [_row_to_turn_dict(r) for r in reversed(rows)]

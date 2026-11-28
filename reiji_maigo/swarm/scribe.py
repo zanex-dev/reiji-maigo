@@ -320,6 +320,30 @@ def _merge_event_detail(
     return merged
 
 
+_TURN_TRUNCATE_MARKER = "\n...[truncated]...\n"
+_TURN_CLIP_HEAD_CHARS = 1600
+_TURN_CLIP_TAIL_CHARS = 700
+
+
+def _clip_turn_content(text: str, max_chars: int = 2400) -> str:
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= len(_TURN_TRUNCATE_MARKER):
+        return text[:max_chars]
+    budget = max_chars - len(_TURN_TRUNCATE_MARKER)
+    if budget >= _TURN_CLIP_HEAD_CHARS + _TURN_CLIP_TAIL_CHARS:
+        head = _TURN_CLIP_HEAD_CHARS
+        tail = _TURN_CLIP_TAIL_CHARS
+    else:
+        head = max(1, int(budget * 0.7))
+        tail = max(0, budget - head)
+    if tail <= 0:
+        return f"{text[:head]}{_TURN_TRUNCATE_MARKER}"
+    return f"{text[:head]}{_TURN_TRUNCATE_MARKER}{text[-tail:]}"
+
+
 def _format_user_payload(
     *,
     pool_snapshot: str,
@@ -332,7 +356,7 @@ def _format_user_payload(
             "episode_id": _extract_episode_id(t),
             "turn_id": _extract_turn_id(t),
             "role": str(t.get("role", "user")),
-            "content": str(t.get("content", "")),
+            "content": _clip_turn_content(str(t.get("content", ""))),
         }
         if t.get("created_at"):
             entry["created_at"] = str(t["created_at"])
@@ -453,6 +477,7 @@ class ScribeAgent:
                     "clamped_spans": clamped_spans,
                     "prompt_tokens": call_result.prompt_tokens,
                     "completion_tokens": call_result.completion_tokens,
+                    "cached_l0_tokens": call_result.cached_l0_tokens,
                     "model_elapsed_ms": call_result.elapsed_ms,
                     "elapsed_ms": elapsed_ms,
                     "prefix_sha256": call_result.prefix_sha256,

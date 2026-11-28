@@ -284,6 +284,46 @@ class TestBareKernelCLI(unittest.TestCase):
             code = cli_main(["--home", tmp, "status"])
             self.assertEqual(code, 0)
 
+    def test_cli_gbk_console_handles_emoji_without_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "reiji_gbk_home"
+            with ReijiMemoryEngine(home=home, disable_plugins=True, load_plugins=False) as engine:
+                tid = engine.append_turn("ep_gbk", "user", "🕰️ GBK 控制台 Emoji 兼容性回归测试")
+                engine.pool.create_event(
+                    "🕰️ 零时迷子 GBK 冒烟",
+                    "确认非 UTF-8 管道输出 Emoji 不崩溃",
+                    SourceSpan("ep_gbk", tid, tid),
+                )
+
+            env = dict(os.environ)
+            env["REIJI_MAIGO_DISABLE_PLUGINS"] = "1"
+            env["REIJI_MAIGO_HOME"] = str(home)
+            env["PYTHONIOENCODING"] = "gbk"
+            env.pop("PYTHONUTF8", None)
+            existing_py = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = (
+                f"{REPO_ROOT}{os.pathsep}{existing_py}" if existing_py else str(REPO_ROOT)
+            )
+
+            for cli_args in (["status"], ["pool"]):
+                res = subprocess.run(
+                    [sys.executable, "-m", "reiji_maigo", *cli_args],
+                    cwd=str(REPO_ROOT),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="gbk",
+                    errors="replace",
+                    check=False,
+                )
+                self.assertEqual(
+                    res.returncode,
+                    0,
+                    f"CLI {cli_args} failed under GBK: stderr={res.stderr!r}",
+                )
+                self.assertNotIn("UnicodeEncodeError", res.stderr)
+            self.assertIn("零时迷子 GBK 冒烟", res.stdout)
+
 
 class TestShinobuBridge(unittest.TestCase):
     """Verify standalone zero-ImportError Shinobu bridge and live ShinobuKernel attachment."""

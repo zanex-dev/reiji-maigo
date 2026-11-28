@@ -401,6 +401,34 @@ class ActivePoolTests(unittest.TestCase):
         self.assertIn("[ActivePool]", tight_snapshot)
         self.assertIn("[Undigested Tail]", tight_snapshot)
 
+    def test_render_snapshot_undigested_tail_prefers_latest_turns_when_over_12(self) -> None:
+        turn_ids = [
+            self.db.append_turn(
+                "ep_tail30",
+                "user" if i % 2 else "assistant",
+                f"未消化测试消息序号_{i}",
+                self._iso_after(hours=i / 60.0),
+            )
+            for i in range(1, 31)
+        ]
+        pool = ActivePool(self.db, max_events=8, max_tokens=1500)
+        snapshot = pool.render_snapshot(
+            now_iso=self._iso_after(hours=1),
+            include_undigested=True,
+        )
+        self.assertIn("[Undigested Tail]", snapshot)
+        # Must show the newest turns (#19..#30) in chronological order, NOT oldest (#1..#12).
+        self.assertIn(f"#{turn_ids[-1]}", snapshot)
+        self.assertIn(f"#{turn_ids[-12]}", snapshot)
+        self.assertNotIn(f"#{turn_ids[0]} ", snapshot)
+        self.assertNotIn(f"#{turn_ids[11]} ", snapshot)
+        self.assertNotIn("未消化测试消息序号_1\n", snapshot)
+        self.assertIn("未消化测试消息序号_30", snapshot)
+        self.assertLess(
+            snapshot.index(f"#{turn_ids[-12]}"),
+            snapshot.index(f"#{turn_ids[-1]}"),
+        )
+
     def test_validation_and_error_handling(self) -> None:
         span = SourceSpan("ep_err", 1, 1)
         with self.assertRaises(ValueError):
