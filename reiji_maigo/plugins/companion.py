@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -349,7 +349,7 @@ def _parse_hooks_json(raw_text: str) -> tuple[dict[str, Any] | None, str | None]
 
 
 def _allocate_corrupt_backup_path(hooks_path: Path) -> Path:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     candidate = hooks_path.parent / f"{hooks_path.name}.corrupt-{stamp}.bak"
     counter = 1
     while candidate.exists():

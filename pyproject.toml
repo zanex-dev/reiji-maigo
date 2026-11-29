@@ -8,7 +8,7 @@ version = "0.3.0"
 description = "Zero-dependency temporal memory microkernel, immutable data contracts, and fault-isolated plugin foundation."
 readme = "README.md"
 license = { text = "PolyForm-Noncommercial-1.0.0" }
-requires-python = ">=3.10"
+requires-python = ">=3.15"
 authors = [
     { name = "zanex", email = "310354113+zanex-dev@users.noreply.github.com" }
 ]
@@ -24,9 +24,7 @@ classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Software Development :: Libraries :: Application Frameworks",
 ]
 dependencies = []

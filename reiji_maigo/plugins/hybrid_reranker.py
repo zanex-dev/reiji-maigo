@@ -23,7 +23,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 import logging
 import re
@@ -166,7 +166,7 @@ _METADATA_STATE_KEYS: frozenset[str] = frozenset(
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _utc_now_iso() -> str:
@@ -178,12 +178,10 @@ def _parse_iso_datetime(value: str) -> datetime:
     cleaned = value.strip()
     if not cleaned:
         raise ValueError("Empty ISO timestamp")
-    if cleaned.endswith(("Z", "z")):
-        cleaned = f"{cleaned[:-1]}+00:00"
     dt = datetime.fromisoformat(cleaned)
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _normalize_text(text: str) -> str:

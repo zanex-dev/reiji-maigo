@@ -13,7 +13,7 @@ server, and unit-test environments never incur a GUI import overhead.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 import logging
 from pathlib import Path
@@ -53,7 +53,7 @@ THEME: dict[str, str] = {
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _table_exists(engine: ReijiMemoryEngine, table_name: str) -> bool:

@@ -12,10 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-try:
-    import tomllib  # Python 3.11+
-except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
-    tomllib = None  # type: ignore[assignment]
+import tomllib
 
 from reiji_maigo.core.contracts import SourceSpan
 from reiji_maigo.engine import ReijiMemoryEngine
@@ -395,15 +392,14 @@ class TestFinalFlagshipGate(unittest.TestCase):
         self.assertIn('version = "0.3.0"', pyproject_raw)
         self.assertIn('readme = "README.md"', pyproject_raw)
 
-        if tomllib is not None:
-            data = tomllib.loads(pyproject_raw)
-            project = data["project"]
-            self.assertEqual(project["version"], "0.3.0")
-            self.assertEqual(project["readme"], "README.md")
-            self.assertEqual(project["dependencies"], [])
-            self.assertEqual(project["license"], {"text": "PolyForm-Noncommercial-1.0.0"})
-            reiji_eps = project["entry-points"]["reiji_maigo.plugins"]
-            self.assertEqual(set(reiji_eps.keys()), EXPECTED_BUILTIN_PLUGINS)
+        data = tomllib.loads(pyproject_raw)
+        project = data["project"]
+        self.assertEqual(project["version"], "0.3.0")
+        self.assertEqual(project["readme"], "README.md")
+        self.assertEqual(project["dependencies"], [])
+        self.assertEqual(project["license"], {"text": "PolyForm-Noncommercial-1.0.0"})
+        reiji_eps = project["entry-points"]["reiji_maigo.plugins"]
+        self.assertEqual(set(reiji_eps.keys()), EXPECTED_BUILTIN_PLUGINS)
 
     def test_cleanroom_scan_zero_leaks_across_pkg_readme_and_agents(self) -> None:
         targets: list[Path] = sorted((REPO_ROOT / "reiji_maigo").rglob("*.py"))

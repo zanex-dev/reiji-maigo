@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 import re
 import sqlite3
@@ -20,7 +20,7 @@ _WHITESPACE_RE = re.compile(r"\s+")
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _normalize_tag(raw_tag: str) -> str:

@@ -31,33 +31,10 @@ PKG_ROOT = REPO_ROOT / "reiji_maigo"
 
 
 def _load_pyproject() -> dict:
-    pyproject_path = REPO_ROOT / "pyproject.toml"
-    raw = pyproject_path.read_bytes()
-    try:
-        import tomllib
+    import tomllib
 
-        return tomllib.loads(raw.decode("utf-8"))
-    except ModuleNotFoundError:
-        # Python 3.10 fallback: parse needed sections minimally.
-        text = raw.decode("utf-8")
-        result: dict = {"project": {"dependencies": [], "entry-points": {}}}
-        current_ep: str | None = None
-        for line in text.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            m_ep = re.match(r'^\[project\.entry-points\."([^"]+)"\]$', stripped)
-            if m_ep:
-                current_ep = m_ep.group(1)
-                result["project"]["entry-points"][current_ep] = {}
-                continue
-            if stripped.startswith("["):
-                current_ep = None
-                continue
-            if current_ep and "=" in stripped:
-                k, v = [part.strip() for part in stripped.split("=", 1)]
-                result["project"]["entry-points"][current_ep][k] = v.strip('"')
-        return result
+    pyproject_path = REPO_ROOT / "pyproject.toml"
+    return tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
 
 
 class _DuckPanelHost:

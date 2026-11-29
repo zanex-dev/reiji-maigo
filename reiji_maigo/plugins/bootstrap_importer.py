@@ -14,7 +14,7 @@ filesystem reparse points / symlinks are skipped without dereferencing.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import hashlib
 import json
 import os
@@ -87,7 +87,7 @@ _FILE_ATTRIBUTE_REPARSE_POINT: int = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_P
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _emit_json(payload: Any) -> None:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import math
 import unittest
 
@@ -20,7 +20,7 @@ class ActivePoolTests(unittest.TestCase):
     def setUp(self) -> None:
         self.db = ReijiDatabase(":memory:")
         self.pool = ActivePool(self.db, max_events=8, max_tokens=900)
-        self.base_dt = datetime(2026, 11, 27, 12, 0, 0, tzinfo=timezone.utc)
+        self.base_dt = datetime(2026, 11, 27, 12, 0, 0, tzinfo=UTC)
         self.base_iso = self.base_dt.isoformat()
 
     def tearDown(self) -> None:

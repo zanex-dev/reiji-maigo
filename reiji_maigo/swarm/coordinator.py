@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 import ctypes
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
@@ -153,12 +153,11 @@ _CURATE_LOCK_STALE_SEC = 600.0
 def _parse_iso_to_epoch(now_iso: str | None) -> tuple[float, str]:
     if now_iso is not None and str(now_iso).strip():
         raw = str(now_iso).strip()
-        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
-        dt = datetime.fromisoformat(normalized)
+        dt = datetime.fromisoformat(raw)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return dt.timestamp(), raw
-    now_dt = datetime.now(timezone.utc)
+    now_dt = datetime.now(UTC)
     return now_dt.timestamp(), now_dt.isoformat()
 
 

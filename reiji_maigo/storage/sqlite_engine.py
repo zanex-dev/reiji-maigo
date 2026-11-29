@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 import sqlite3
 import threading
@@ -144,7 +144,7 @@ CREATE INDEX IF NOT EXISTS idx_pending_backfills_status
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _row_to_turn_dict(row: sqlite3.Row) -> dict[str, Any]:

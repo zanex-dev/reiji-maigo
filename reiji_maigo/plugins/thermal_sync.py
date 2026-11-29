@@ -6,7 +6,7 @@ import argparse
 from collections.abc import Mapping
 import ctypes
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
@@ -479,13 +479,12 @@ def _parse_epoch_value(value: Any) -> float | None:
             return _parse_epoch_value(float(raw))
         except ValueError:
             pass
-        iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
         try:
-            dt = datetime.fromisoformat(iso)
+            dt = datetime.fromisoformat(raw)
         except ValueError:
             return None
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return dt.timestamp()
     return None
 
@@ -493,7 +492,7 @@ def _parse_epoch_value(value: Any) -> float | None:
 def _epoch_to_iso(epoch: float | None) -> str | None:
     if epoch is None:
         return None
-    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+    return datetime.fromtimestamp(epoch, tz=UTC).isoformat()
 
 
 def _extract_text_content(raw_content: Any) -> str:

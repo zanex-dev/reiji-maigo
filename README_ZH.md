@@ -5,14 +5,14 @@
 <h1 align="center">Reiji-Maigo (零时迷子)</h1>
 
 <p align="center">
-  <strong>纯 Python 3.10+ 零依赖双层工作记忆与双时态状态机微内核 —— 单文件 SQLite WAL、100% 锁定 L0 前缀缓存、无头三蜂异步蒸馏、四层零信任安全装甲与 7 位小数反 MemoryTax 算力经济学账本。</strong>
+  <strong>纯 Python 3.15+ 零依赖双层工作记忆与双时态状态机微内核 —— 单文件 SQLite WAL、100% 锁定 L0 前缀缓存、无头三蜂异步蒸馏、四层零信任安全装甲与 7 位小数反 MemoryTax 算力经济学账本。</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/zanex-dev/reiji-maigo/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/tests-330%2F330%20passing-brightgreen" alt="Tests 330/330" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-v0.3.0-be123c" alt="Version v0.3.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-e11d48.svg" alt="License: PolyForm Noncommercial 1.0.0" /></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.10%2B%20(0%20deps)-3776AB.svg" alt="Python 3.10+ (0 deps)" /></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.15%2B%20(0%20deps)-3776AB.svg" alt="Python 3.15+ (0 deps)" /></a>
   <img src="https://img.shields.io/badge/L0%20KV%20Cache-100%25%20Locked-d97706" alt="100% L0 Cache Locked" />
   <img src="https://img.shields.io/badge/network-stdio%20%2F%20127.0.0.1%20only-059669" alt="Loopback and Stdio Only" />
 </p>
@@ -27,7 +27,7 @@
 
 记忆库是 AI Agent 最敏感的神经中枢——一旦被恶意外部网页注入“伪造长期指令”或意外录入了明文 API Key，就会造成永久性的跨会话毒化与泄密。`reiji-maigo` 从第一行代码起执行严苛的物理隔离与密码学自证：
 
-1. **100% 零第三方依赖（`dependencies = []`）**：微内核、SQLite WAL + CJK 双字 `FTS5` 引擎、海马体 `PPR` 图扩散、三蜂编排、安全保险箱与原生 `Stdio MCP` 全部构建于 Python `>= 3.10` 标准库（及原生 Win32 `ctypes`），彻底杜绝第三方 `pip` 供应链投毒。
+1. **100% 零第三方依赖（`dependencies = []`）**：微内核、SQLite WAL + CJK 双字 `FTS5` 引擎、海马体 `PPR` 图扩散、三蜂编排、安全保险箱与原生 `Stdio MCP` 全部构建于 Python `>= 3.15` 标准库（及原生 Win32 `ctypes`），彻底杜绝第三方 `pip` 供应链投毒。
 2. **默认零外联与独占回环守卫（`127.0.0.1` / `Stdio`）**：
    - `reiji mcp` 仅走本地标准输入输出流（`stdin/stdout`），零网络端口监听；
    - `reiji serve` 强制绑定 `127.0.0.1`（Windows 下启用 `SO_EXCLUSIVEADDRUSE` 防端口劫持），内置反 DNS 重绑定（校验 `Host`/`Origin`）与有界反重放守卫（`ReplayGuard`）；
@@ -164,7 +164,7 @@ flowchart TB
 
 ### 1. 零依赖安装与自检
 
-仅需 **Python 3.10+**，无需安装任何第三方包：
+仅需 **Python 3.15+**，无需安装任何第三方包：
 
 ```bash
 git clone https://github.com/zanex-dev/reiji-maigo.git

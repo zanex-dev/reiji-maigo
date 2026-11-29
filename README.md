@@ -5,14 +5,14 @@
 <h1 align="center">Reiji-Maigo (零时迷子)</h1>
 
 <p align="center">
-  <strong>Zero-Dependency Two-Tier Working Memory &amp; Bitemporal State Microkernel in Pure Python 3.10+ Stdlib — Single-File SQLite WAL, 100% Locked L0 Prefix Cache, Headless Three-Bee Swarm, Four-Layer Zero-Trust Armor, and 7-Decimal Anti-MemoryTax Ledger.</strong>
+  <strong>Zero-Dependency Two-Tier Working Memory &amp; Bitemporal State Microkernel in Pure Python 3.15+ Stdlib — Single-File SQLite WAL, 100% Locked L0 Prefix Cache, Headless Three-Bee Swarm, Four-Layer Zero-Trust Armor, and 7-Decimal Anti-MemoryTax Ledger.</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/zanex-dev/reiji-maigo/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/tests-330%2F330%20passing-brightgreen" alt="Tests 330/330" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-v0.3.0-be123c" alt="Version v0.3.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-e11d48.svg" alt="License: PolyForm Noncommercial 1.0.0" /></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.10%2B%20(0%20deps)-3776AB.svg" alt="Python 3.10+ (0 deps)" /></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.15%2B%20(0%20deps)-3776AB.svg" alt="Python 3.15+ (0 deps)" /></a>
   <img src="https://img.shields.io/badge/L0%20KV%20Cache-100%25%20Locked-d97706" alt="100% L0 Cache Locked" />
   <img src="https://img.shields.io/badge/network-stdio%20%2F%20127.0.0.1%20only-059669" alt="Loopback and Stdio Only" />
 </p>
@@ -27,7 +27,7 @@
 
 Long-term memory is an AI agent's highest-value attack surface — a single prompt-injected tool output or accidentally stored API key can poison every future session. `reiji-maigo` enforces strict physical and cryptographic boundaries from line one:
 
-1. **Zero Third-Party Dependencies (`dependencies = []`)**: The microkernel, SQLite WAL + CJK-Bigram `FTS5` ledger, `Personalized PageRank` graph engine, three-bee swarm, encrypted vault, and native `Stdio MCP` server run **100% on the Python `>= 3.10` standard library** (plus native Win32 `ctypes`) — zero external `pip` supply-chain risk.
+1. **Zero Third-Party Dependencies (`dependencies = []`)**: The microkernel, SQLite WAL + CJK-Bigram `FTS5` ledger, `Personalized PageRank` graph engine, three-bee swarm, encrypted vault, and native `Stdio MCP` server run **100% on the Python `>= 3.15` standard library** (plus native Win32 `ctypes`) — zero external `pip` supply-chain risk.
 2. **Zero Unprompted External Egress (`Stdio` / `127.0.0.1` Only)**:
    - `reiji mcp` operates strictly over local `stdin/stdout` pipes with zero open network ports;
    - `reiji serve` hard-enforces `127.0.0.1` (`SO_EXCLUSIVEADDRUSE` on Windows to prevent port hijacking), anti-DNS-rebinding `Host`/`Origin` validation, and bounded `ReplayGuard` request-ID protection;
@@ -164,7 +164,7 @@ flowchart TB
 
 ### 1. Install & Inspect (Zero External Dependencies)
 
-Requires **Python 3.10+** with zero third-party packages:
+Requires **Python 3.15+** with zero third-party packages:
 
 ```bash
 git clone https://github.com/zanex-dev/reiji-maigo.git

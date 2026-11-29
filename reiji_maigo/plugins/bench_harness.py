@@ -22,7 +22,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal, ROUND_HALF_UP
 import json
 import math
@@ -237,7 +237,7 @@ _CASE_SPECS: tuple[BenchCaseSpec, ...] = (
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _estimate_tokens(text: str) -> int:
