@@ -8,17 +8,20 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
 
 from reiji_maigo import cli
 from reiji_maigo.engine import ReijiMemoryEngine
+from reiji_maigo.security.vault import _file_lock
 from reiji_maigo.swarm.archivist import ArchivistReport
 from reiji_maigo.swarm.coordinator import (
     SwarmCoordinator,
     _CURATE_LOCK_FILENAME,
     _CURATE_STATE_FILENAME,
+    _save_curate_state_if_owned,
 )
 from reiji_maigo.swarm.scribe import DEFAULT_WATERMARK_KEY, ScribeDigestReport
 
@@ -53,6 +56,70 @@ class TestAutoCurate(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
+
+    def test_slow_archivist_renews_lease_during_contention(self) -> None:
+        entered, release = threading.Event(), threading.Event()
+        results = []
+        def slow_archivist(**_kwargs):
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return ArchivistReport((), (), (), (), (), (), (), 1)
+        with ReijiMemoryEngine(home=self.home, load_plugins=False) as engine, SwarmCoordinator(engine, runner=_dummy_runner) as coord:
+            lock_path = self.home / _CURATE_LOCK_FILENAME
+            with patch("reiji_maigo.swarm.coordinator._CURATE_LOCK_STALE_SEC", 0.3), patch.object(engine.pool, "plan_midnight_triage", return_value={"work": [1]}), patch.object(coord, "run_midnight_archivist", side_effect=slow_archivist):
+                worker = threading.Thread(target=lambda: results.append(coord.auto_curate()))
+                worker.start()
+                try:
+                    self.assertTrue(entered.wait(2))
+                    initial = json.loads(lock_path.read_text(encoding="utf-8"))
+                    with _file_lock(lock_path.with_name(f"{lock_path.name}.guard")):
+                        time.sleep(0.15)
+                    for _ in range(8):
+                        time.sleep(0.05)
+                        self.assertEqual(coord.auto_curate()["reason"], "locked")
+                    self.assertGreater(json.loads(lock_path.read_text(encoding="utf-8"))["heartbeat_epoch"], initial["heartbeat_epoch"])
+                finally:
+                    release.set()
+                    worker.join(timeout=3)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(results[0]["reason"], "curated")
+                self.assertFalse(lock_path.exists())
+
+    def test_takeover_stops_scheduling_and_preserves_successor_files(self) -> None:
+        for phase, token in (("scribe", "successor"), ("scribe_failure", "successor"), ("midnight", "successor"), ("scribe", None)):
+            with self.subTest(phase=phase, token=token), ReijiMemoryEngine(home=self.home / f"{phase}_{token}", load_plugins=False) as engine, SwarmCoordinator(engine, runner=_dummy_runner) as coord:
+                _seed_turns(engine, 2)
+                lock_path, state_path = engine.home / _CURATE_LOCK_FILENAME, engine.home / _CURATE_STATE_FILENAME
+                successor_data = {"pid": os.getpid(), "heartbeat_epoch": time.time()}
+                if token is not None:
+                    successor_data["owner_token"] = token
+                successor = json.dumps(successor_data)
+                def take_over(**_kwargs):
+                    with _file_lock(lock_path.with_name(f"{lock_path.name}.guard")):
+                        lock_path.write_text(successor, encoding="utf-8")
+                        state_path.write_text('{"successor": true}', encoding="utf-8")
+                    if phase == "scribe_failure":
+                        raise RuntimeError("scribe failed after takeover")
+                    return ScribeDigestReport(1, 0, (), (), 0, 1) if phase == "scribe" else ArchivistReport((), (), (), (), (), (), (), 1)
+                with patch.object(engine.pool, "plan_midnight_triage", return_value={"work": [1]}), patch.object(coord, "run_scribe_now", side_effect=take_over) as scribe, patch.object(coord, "run_midnight_archivist", side_effect=take_over) as midnight:
+                    result = coord.auto_curate(min_undigested=12 if phase == "midnight" else 0)
+                self.assertEqual(result, {"ok": False, "skipped": True, "reason": "lock_lost"})
+                self.assertEqual((scribe.call_count, midnight.call_count), (0, 1) if phase == "midnight" else (1, 0))
+                self.assertFalse(_save_curate_state_if_owned(lock_path, "old-token", state_path, {"overwritten": True}))
+                self.assertEqual(state_path.read_text(encoding="utf-8"), '{"successor": true}')
+                self.assertEqual(lock_path.read_text(encoding="utf-8"), successor)
+                lock_path.unlink()
+
+    def test_pending_backfill_alone_triggers_midnight(self) -> None:
+        with ReijiMemoryEngine(home=self.home, load_plugins=False) as engine, SwarmCoordinator(engine, runner=_dummy_runner) as coord:
+            engine.append_turn("backfill", "user", "Unique backfill evidence")
+            engine.cards.deep_slice_level3("Unique backfill", limit=1, pad=0)
+            self.assertTrue(engine.cards.list_pending_backfills())
+            self.assertFalse(any(engine.pool.plan_midnight_triage().values()))
+            with patch.object(coord, "run_midnight_archivist", return_value=ArchivistReport((), (), (), (), (), (), (), 1)) as midnight:
+                result = coord.auto_curate()
+            self.assertTrue(result["midnight_ran"])
+            midnight.assert_called_once()
 
     def test_unconfigured_runner_skips_cleanly(self) -> None:
         with patch.dict(os.environ, _env_without_reiji(), clear=True):

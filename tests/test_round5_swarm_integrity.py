@@ -148,7 +148,6 @@ class TestArchivistL1GateIntegrity(unittest.TestCase):
                 revoked_cards: list[str] = []
                 superseded_seen: set[str] = set()
                 revoked_seen: set[str] = set()
-                metrics: dict[str, Any] = {}
 
                 agent._apply_tepa_and_links(
                     new_card,
@@ -157,9 +156,8 @@ class TestArchivistL1GateIntegrity(unittest.TestCase):
                         "revoke_card_ids": [old_rev.card_id],
                         "related_card_ids": [],
                     },
-                    unseen_domain_candidates=[],
+                    allowed_candidate_ids={old_sup.card_id, old_rev.card_id},
                     ts="2026-11-29T04:00:00Z",
-                    metrics=metrics,
                     superseded_cards=superseded_cards,
                     revoked_cards=revoked_cards,
                     superseded_seen=superseded_seen,
@@ -274,9 +272,8 @@ class TestArchivistL1GateIntegrity(unittest.TestCase):
                 agent._apply_tepa_and_links(
                     new_card,
                     llm_data={"supersede_card_ids": [old_card.card_id]},
-                    unseen_domain_candidates=[],
+                    allowed_candidate_ids={old_card.card_id},
                     ts="2026-11-29T04:00:00Z",
-                    metrics={},
                     superseded_cards=superseded_cards,
                     revoked_cards=revoked_cards,
                     superseded_seen=superseded_seen,

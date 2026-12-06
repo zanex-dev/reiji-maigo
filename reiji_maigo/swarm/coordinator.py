@@ -20,6 +20,7 @@ from collections.abc import Iterable, Mapping
 import ctypes
 from datetime import UTC, datetime
 import json
+import logging
 import os
 from pathlib import Path
 import threading
@@ -27,6 +28,7 @@ import time
 from typing import TYPE_CHECKING, Any
 import uuid
 
+from reiji_maigo.security.vault import _file_lock
 from reiji_maigo.swarm.archivist import (
     ARCHIVIST_L0_PREFIX,
     ArchivistAgent,
@@ -38,7 +40,6 @@ from reiji_maigo.swarm.guards import (
     ScribeCapabilities,
     build_role_capabilities,
     ensure_swarm_tables,
-    list_swarm_telemetry,
 )
 from reiji_maigo.swarm.runner import (
     ENV_FLASH_API_KEY,
@@ -218,112 +219,71 @@ def _is_curate_lock_stale(lock_path: Path, *, stale_sec: float = _CURATE_LOCK_ST
         raw = lock_path.read_text(encoding="utf-8")
         data = json.loads(raw)
         if isinstance(data, Mapping):
-            raw_epoch = data.get("created_epoch")
+            raw_epoch = data.get("heartbeat_epoch", data.get("created_epoch"))
             if isinstance(raw_epoch, (int, float)) and not isinstance(raw_epoch, bool):
                 created_epoch = float(raw_epoch)
             raw_pid = data.get("pid")
             if isinstance(raw_pid, int) and not isinstance(raw_pid, bool):
                 pid = raw_pid
-    except Exception:
-        pass
+    except (OSError, ValueError):
+        created_epoch = None
+    if pid is not None and not _is_pid_alive(pid):
+        return True
     if created_epoch is None:
         try:
             created_epoch = float(lock_path.stat().st_mtime)
         except OSError:
             return True
-    if now_wall - created_epoch >= stale_sec:
-        return True
-    if pid is not None and not _is_pid_alive(pid):
-        return True
-    return False
+    return now_wall - created_epoch >= stale_sec
 
 
-def _acquire_curate_lock(lock_path: Path, *, stale_sec: float = _CURATE_LOCK_STALE_SEC) -> bool:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(
-        {"pid": os.getpid(), "created_epoch": round(time.time(), 3)},
-        ensure_ascii=False,
-    ).encode("utf-8")
+def _acquire_curate_lock(
+    lock_path: Path, *, stale_sec: float = _CURATE_LOCK_STALE_SEC, owner_token: str | None = None,
+) -> bool:
     try:
-        fd = os.open(os.fspath(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        try:
-            os.write(fd, payload)
-        finally:
-            os.close(fd)
-        return True
-    except FileExistsError:
-        pass
-
-    if not _is_curate_lock_stale(lock_path, stale_sec=stale_sec):
-        return False
-
-    reclaim_guard = lock_path.with_name(f"{lock_path.name}.reclaim")
-    guard_fd: int | None = None
-    try:
-        guard_fd = os.open(os.fspath(reclaim_guard), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        try:
-            if time.time() - float(reclaim_guard.stat().st_mtime) >= max(stale_sec, 10.0):
-                reclaim_guard.unlink()
-                guard_fd = os.open(os.fspath(reclaim_guard), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            else:
+        with _file_lock(lock_path.with_name(f"{lock_path.name}.guard")):
+            if not _is_curate_lock_stale(lock_path, stale_sec=stale_sec):
                 return False
-        except OSError:
-            return False
+            now = time.time()
+            _save_curate_state(lock_path, {
+                "pid": os.getpid(), "owner_token": owner_token or uuid.uuid4().hex,
+                "created_epoch": now, "heartbeat_epoch": now,
+            })
+            return True
     except OSError:
         return False
 
+
+def _refresh_curate_lock_heartbeat(lock_path: Path, owner_token: str) -> bool:
     try:
-        os.close(guard_fd)
-        guard_fd = None
-        if not _is_curate_lock_stale(lock_path, stale_sec=stale_sec):
-            return False
-        claimed_path = lock_path.with_name(
-            f"{lock_path.name}.stale.{os.getpid()}.{uuid.uuid4().hex}"
-        )
-        try:
-            os.replace(lock_path, claimed_path)
-        except OSError:
-            return False
-        try:
-            claimed_path.unlink()
-        except OSError:
-            pass
-        try:
-            fd = os.open(os.fspath(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            try:
-                os.write(fd, payload)
-            finally:
-                os.close(fd)
+        with _file_lock(lock_path.with_name(f"{lock_path.name}.guard")):
+            data = _load_curate_state(lock_path)
+            if data.get("owner_token") != owner_token:
+                return False
+            data["heartbeat_epoch"] = time.time()
+            _save_curate_state(lock_path, data)
             return True
-        except OSError:
-            return False
-    finally:
-        if guard_fd is not None:
-            try:
-                os.close(guard_fd)
-            except OSError:
-                pass
-        try:
-            reclaim_guard.unlink()
-        except OSError:
-            pass
-
-
-def _release_curate_lock(lock_path: Path) -> None:
-    try:
-        raw = lock_path.read_text(encoding="utf-8")
-        data = json.loads(raw)
-        if isinstance(data, Mapping) and data.get("pid") not in (None, os.getpid()):
-            return
-    except FileNotFoundError:
-        return
-    except Exception:
-        pass
-    try:
-        lock_path.unlink()
     except OSError:
-        pass
+        return False
+
+
+def _save_curate_state_if_owned(
+    lock_path: Path, owner_token: str, state_path: Path, state: Mapping[str, Any],
+) -> bool:
+    with _file_lock(lock_path.with_name(f"{lock_path.name}.guard")):
+        if _load_curate_state(lock_path).get("owner_token") != owner_token:
+            return False
+        _save_curate_state(state_path, state)
+        return True
+
+
+def _release_curate_lock(lock_path: Path, *, owner_token: str | None = None) -> None:
+    with _file_lock(lock_path.with_name(f"{lock_path.name}.guard")):
+        data = _load_curate_state(lock_path)
+        if (data.get("owner_token") != owner_token if owner_token is not None
+                else data.get("pid") != os.getpid()):
+            return
+        lock_path.unlink(missing_ok=True)
 
 
 def _load_curate_state(state_path: Path) -> dict[str, Any]:
@@ -339,8 +299,11 @@ def _load_curate_state(state_path: Path) -> dict[str, Any]:
 def _save_curate_state(state_path: Path, state: Mapping[str, Any]) -> None:
     state_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = state_path.with_name(f"{state_path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(dict(state), ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, state_path)
+    try:
+        tmp.write_text(json.dumps(dict(state), ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, state_path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 class SwarmCoordinator:
@@ -547,11 +510,20 @@ class SwarmCoordinator:
         lock_path = home / _CURATE_LOCK_FILENAME
         state_path = home / _CURATE_STATE_FILENAME
 
-        if not _acquire_curate_lock(lock_path):
+        owner_token = uuid.uuid4().hex
+        if not _acquire_curate_lock(lock_path, stale_sec=_CURATE_LOCK_STALE_SEC, owner_token=owner_token):
             return {"ok": True, "skipped": True, "reason": "locked"}
 
+        stop_event, lock_lost = threading.Event(), threading.Event()
+        def heartbeat() -> None:
+            while not stop_event.wait(max(0.05, min(_CURATE_LOCK_STALE_SEC / 3.0, 60.0))):
+                if not _refresh_curate_lock_heartbeat(lock_path, owner_token):
+                    lock_lost.set()
+                    return
+        hb_thread = threading.Thread(target=heartbeat, daemon=True)
         started = time.monotonic()
         try:
+            hb_thread.start()
             now_epoch, effective_now_iso = _parse_iso_to_epoch(now_iso)
             state = _load_curate_state(state_path)
             watermark_before, undigested_before = self._count_undigested_turns()
@@ -574,12 +546,15 @@ class SwarmCoordinator:
 
             if should_run_scribe:
                 for _ in range(max_batches):
+                    if lock_lost.is_set() or not _refresh_curate_lock_heartbeat(lock_path, owner_token):
+                        return {"ok": False, "skipped": True, "reason": "lock_lost"}
                     try:
                         report = self.run_scribe_now(now_iso=now_iso)
                     except Exception:
                         state["last_scribe_epoch"] = round(now_epoch, 3)
                         state["last_scribe_iso"] = effective_now_iso
-                        _save_curate_state(state_path, state)
+                        if lock_lost.is_set() or not _save_curate_state_if_owned(lock_path, owner_token, state_path, state):
+                            return {"ok": False, "skipped": True, "reason": "lock_lost"}
                         raise
                     batches_run += 1
                     turns_digested += int(report.turns_digested)
@@ -602,7 +577,9 @@ class SwarmCoordinator:
             if midnight_due:
                 triage = self._archivist_caps.plan_midnight_triage(now_iso=now_iso)
                 has_triage_work = isinstance(triage, Mapping) and any(bool(items) for items in triage.values())
-                if has_triage_work:
+                if has_triage_work or self._archivist_caps.list_pending_backfills():
+                    if lock_lost.is_set() or not _refresh_curate_lock_heartbeat(lock_path, owner_token):
+                        return {"ok": False, "skipped": True, "reason": "lock_lost"}
                     arch_report = self.run_midnight_archivist(now_iso=now_iso)
                     midnight_ran = True
                     midnight_summary = {
@@ -621,6 +598,8 @@ class SwarmCoordinator:
             watermark_final, undigested_after = self._count_undigested_turns()
             elapsed_ms = int((time.monotonic() - started) * 1000)
 
+            if lock_lost.is_set() or not _refresh_curate_lock_heartbeat(lock_path, owner_token):
+                return {"ok": False, "skipped": True, "reason": "lock_lost"}
             if batches_run == 0 and not midnight_ran:
                 if (not force) and (undigested_before < min_undigested):
                     reason = "below_threshold"
@@ -642,7 +621,8 @@ class SwarmCoordinator:
                     "elapsed_ms": elapsed_ms,
                 }
 
-            _save_curate_state(state_path, state)
+            if lock_lost.is_set() or not _save_curate_state_if_owned(lock_path, owner_token, state_path, state):
+                return {"ok": False, "skipped": True, "reason": "lock_lost"}
             return {
                 "ok": True,
                 "skipped": False,
@@ -660,13 +640,18 @@ class SwarmCoordinator:
                 "elapsed_ms": elapsed_ms,
             }
         finally:
-            _release_curate_lock(lock_path)
+            stop_event.set()
+            hb_thread.join(timeout=2.0)
+            _release_curate_lock(lock_path, owner_token=owner_token)
 
-    def close(self, *, flush: bool = True, timeout: float | None = 5.0) -> None:
+    def close(self, *, flush: bool = True, timeout: float | None = 5.0) -> bool:
         """Gracefully stop the background AsyncScribeWorker if running."""
         if self._async_worker is not None:
-            self._async_worker.close(flush=flush, timeout=timeout)
+            exited = self._async_worker.close(flush=flush, timeout=timeout)
+            if exited is not True:
+                return False
             self._async_worker = None
+        return True
 
     def __enter__(self) -> SwarmCoordinator:
         return self
@@ -674,30 +659,44 @@ class SwarmCoordinator:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
-    def pulse_summary(self) -> dict[str, Any]:
+    def pulse_summary(self, *, read_only: bool = False) -> dict[str, Any]:
         """Collect structured telemetry across L0 prefix lock, ActivePool, and all three workers."""
-        ensure_swarm_tables(self._engine.db)
-        status_info = self._engine.status()
-        counts = dict(status_info.get("counts", {}))
-
-        watermark = int(self._scribe_caps.get_watermark(DEFAULT_WATERMARK_KEY))
+        if not read_only:
+            ensure_swarm_tables(self._engine.db)
         with self._engine.db.read_connection() as conn:
-            notes_row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM pool_event_notes"
-            ).fetchone()
-            undigested_row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM raw_turns WHERE turn_id > ?",
-                (watermark,),
-            ).fetchone()
-            telemetry_count_row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM swarm_telemetry"
-            ).fetchone()
-
-        event_notes_count = int(notes_row["cnt"]) if notes_row is not None else 0
-        undigested_count = int(undigested_row["cnt"]) if undigested_row is not None else 0
-        telemetry_total = int(telemetry_count_row["cnt"]) if telemetry_count_row is not None else 0
-
-        rows = list_swarm_telemetry(self._engine.db, limit=500)
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if read_only:
+                counts = {key: int(conn.execute(f"SELECT COUNT(*) FROM {table} {where}").fetchone()[0])
+                          if table in tables else 0 for key, (table, where) in {
+                    "raw_turns": ("raw_turns", ""), "pool_total": ("pool_events", ""),
+                    "pool_visible": ("pool_events", "WHERE status IN ('active','blocked','done','aborted')"),
+                    "cards_total": ("memory_cards", ""), "tags": ("memory_tags", ""),
+                    "cards_active": ("memory_cards", "WHERE lifecycle_status = 'active'"),
+                    "pending_backfills": ("pending_backfills", "WHERE status = 'pending'"),
+                }.items()}
+                status_info = {"home": str(self._engine.home), "db_path": self._engine.db.db_path,
+                               "counts": counts, "security": {
+                    "audit_chain": self._engine.audit.verify_chain(),
+                    "card_seals": self._engine.verify_card_seals(),
+                    "pending_l1": conn.execute("SELECT COUNT(*) FROM mutation_reviews WHERE status = 'pending'").fetchone()[0],
+                }}
+            else:
+                status_info = self._engine.status()
+                counts = dict(status_info.get("counts", {}))
+            watermark = int(self._scribe_caps.get_watermark(DEFAULT_WATERMARK_KEY))
+            event_notes_count = int(conn.execute("SELECT COUNT(*) FROM pool_event_notes").fetchone()[0]) if "pool_event_notes" in tables else 0
+            undigested_count = int(conn.execute("SELECT COUNT(*) FROM raw_turns WHERE turn_id > ?", (watermark,)).fetchone()[0])
+            rows = [dict(r) for r in conn.execute("SELECT * FROM swarm_telemetry ORDER BY id DESC")] if "swarm_telemetry" in tables else []
+        telemetry_total = len(rows)
+        prefixes = {"scribe": compute_prefix_sha256(SCRIBE_L0_PREFIX),
+                    "scout": compute_prefix_sha256(SCOUT_L0_PREFIX),
+                    "archivist": compute_prefix_sha256(ARCHIVIST_L0_PREFIX)}
+        for row in rows:
+            row["metrics"] = json.loads(row["metrics_json"])
+        mismatch_count = sum(1 for r in rows if r["role"] in prefixes
+                             and r["metrics"].get("prefix_sha256") is not None
+                             and r["metrics"]["prefix_sha256"] != prefixes[r["role"]])
+        rows = rows[:500]
 
         scribe_stats: dict[str, Any] = {
             "runs": 0,
@@ -809,7 +808,7 @@ class SwarmCoordinator:
         raw_sec = status_info.get("security")
         if not isinstance(raw_sec, Mapping):
             sec_fn = getattr(self._engine, "security_summary", None)
-            raw_sec = sec_fn() if callable(sec_fn) else {}
+            raw_sec = sec_fn() if callable(sec_fn) and not read_only else {}
         chain_info = raw_sec.get("audit_chain") if isinstance(raw_sec, Mapping) else None
         chain_ok = bool(chain_info.get("ok", True)) if isinstance(chain_info, Mapping) else True
         chain_checked = _safe_int(chain_info.get("checked")) if isinstance(chain_info, Mapping) else 0
@@ -841,14 +840,27 @@ class SwarmCoordinator:
             "tax_alert": False,
             "entries_count": 0,
         }
-        try:
-            from reiji_maigo.plugins.roi_ledger import RoiLedger
+        kernel = self._engine.kernel
+        if not kernel.plugins_disabled and "roi_ledger" not in kernel.disabled_plugins:
+            try:
+                if read_only:
+                    if "roi_ledger_entries" in tables:
+                        from reiji_maigo.plugins.roi_ledger import _format_usd, _nano_to_usd_decimal
 
-            ledger = RoiLedger(self._engine.db)
-            ledger.sync_from_swarm_telemetry()
-            economics_stats = dict(ledger.summary())
-        except Exception:  # noqa: BLE001 — optional plugin telemetry fallback
-            pass
+                        with self._engine.db.read_connection() as conn:
+                            n, cost, saved = conn.execute("SELECT COUNT(*), COALESCE(SUM(flash_cost_nano),0), COALESCE(SUM(gross_saved_nano),0) FROM roi_ledger_entries").fetchone()
+                        economics_stats.update(entries_count=n, tax_alert=cost > saved)
+                        economics_stats.update({key: _format_usd(_nano_to_usd_decimal(value)) for key, value in
+                                               (("flash_cost_usd", cost), ("gross_saved_usd", saved), ("net_roi_usd", saved-cost))})
+                        economics_stats["roi_multiple"] = _format_usd(_nano_to_usd_decimal(saved) / _nano_to_usd_decimal(cost)) if cost else "0.0000000"
+                else:
+                    from reiji_maigo.plugins.roi_ledger import RoiLedger
+
+                    ledger = RoiLedger(self._engine.db)
+                    ledger.sync_from_swarm_telemetry()
+                    economics_stats = dict(ledger.summary())
+            except Exception as exc:  # optional plugin telemetry fallback
+                logging.getLogger(__name__).warning("ROI telemetry unavailable: %s", exc)
 
         cold_vault_stats: dict[str, Any] = {
             "vault_dir": str(self._engine.home / "epoch_vault"),
@@ -857,30 +869,41 @@ class SwarmCoordinator:
             "archived_turns_count": 0,
             "cold_stubs_count": 0,
         }
-        try:
-            from reiji_maigo.plugins.epoch_vault import (
-                EpochColdVault,
-                resolve_epoch_vault_dir,
-            )
+        if not kernel.plugins_disabled and "epoch_vault" not in kernel.disabled_plugins:
+            try:
+                from reiji_maigo.plugins.epoch_vault import resolve_epoch_vault_dir
 
-            vault_dir = resolve_epoch_vault_dir(self._engine)
-            cold_vault_stats = dict(
-                EpochColdVault(vault_dir).vault_summary(self._engine)
-            )
-        except Exception:  # noqa: BLE001 — optional plugin telemetry fallback
-            pass
+                vault_dir = resolve_epoch_vault_dir(self._engine)
+                if read_only:
+                    import sqlite3
+
+                    cold_vault_stats["vault_dir"] = str(vault_dir)
+                    index = vault_dir / "epoch_index.db"
+                    if index.is_file():
+                        conn = sqlite3.connect(index.as_uri() + "?mode=ro&immutable=1", uri=True)
+                        try:
+                            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='epochs'").fetchone():
+                                n, cards, turns = conn.execute("SELECT COUNT(*), COALESCE(SUM(card_count),0), COALESCE(SUM(turn_count),0) FROM epochs").fetchone()
+                                cold_vault_stats.update(epoch_count=n, sealed_cards=cards, sealed_turns=turns)
+                        finally:
+                            conn.close()
+                    with self._engine.db.read_connection() as conn:
+                        cold_vault_stats["hot_stub_cards"] = sum(json.loads(r[0]).get("_cold_stub") is True for r in conn.execute("SELECT state_json FROM memory_cards"))
+                else:
+                    from reiji_maigo.plugins.epoch_vault import EpochColdVault
+
+                    cold_vault_stats = dict(EpochColdVault(vault_dir).vault_summary(self._engine))
+            except Exception as exc:  # optional plugin telemetry fallback
+                logging.getLogger(__name__).warning("Cold vault telemetry unavailable: %s", exc)
 
         return {
             "home": status_info.get("home"),
             "db_path": status_info.get("db_path"),
             "l0_cache": {
-                "locked": True,
-                "status": "100% LOCKED",
-                "prefixes": {
-                    "scribe": compute_prefix_sha256(SCRIBE_L0_PREFIX)[:12],
-                    "scout": compute_prefix_sha256(SCOUT_L0_PREFIX)[:12],
-                    "archivist": compute_prefix_sha256(ARCHIVIST_L0_PREFIX)[:12],
-                },
+                "locked": mismatch_count == 0,
+                "status": "DRIFT DETECTED" if mismatch_count else "100% LOCKED",
+                "mismatch_count": mismatch_count,
+                "prefixes": {role: value[:12] for role, value in prefixes.items()},
             },
             "runner": {
                 "configured": self._runner is not None,
@@ -910,9 +933,9 @@ class SwarmCoordinator:
             "telemetry_total": telemetry_total,
         }
 
-    def render_pulse_banner(self) -> str:
+    def render_pulse_banner(self, *, read_only: bool = False) -> str:
         """Render the industrial-grade swarm pulse telemetry banner."""
-        summary = self.pulse_summary()
+        summary = self.pulse_summary(read_only=read_only)
         l0 = summary["l0_cache"]
         runner_info = summary["runner"]
         pool = summary["active_pool"]

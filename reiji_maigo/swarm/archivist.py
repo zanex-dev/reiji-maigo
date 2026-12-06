@@ -18,6 +18,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
+import logging
 import re
 import time
 from typing import Any
@@ -599,7 +600,7 @@ class ArchivistAgent:
             ]
         )
         initial_candidates = self._collect_candidate_active_cards(search_blob, existing_tags)
-        initial_candidate_ids = {c.card_id for c in initial_candidates}
+        allowed_candidate_ids = {c.card_id for c in initial_candidates}
 
         payload: dict[str, Any] = {
             "task": "archive",
@@ -648,37 +649,31 @@ class ArchivistAgent:
         # Discover same-domain active cards matching final tags before inserting new_card
         post_candidates = self._caps.recall_level1(domain, tags, min_tag_hits=1, top_k=6)
         unseen_domain_candidates = [
-            c for c in post_candidates if c.card_id not in initial_candidate_ids
+            c for c in post_candidates if c.card_id not in allowed_candidate_ids
         ]
 
-        new_card = self._caps.archive_pool_event(
-            ev.event_id,
-            domain=domain,
-            tags=tags,
-            state=state,
-            hibernate=hibernate,
-            card_type=card_type,
-            title=title,
-            foresight_note=foresight_note,
-            foresight_until=foresight_until,
-            now_iso=ts,
+        data = self._check_conflicts(
+            {"domain": domain, "card_type": card_type, "title": title,
+             "tags": tags, "summary": state["summary"], "valid_from": ts},
+            data, unseen_domain_candidates, allowed_candidate_ids, metrics,
         )
+        with self._caps._engine.db.transaction(immediate=True):
+            new_card = self._caps.archive_pool_event(
+                ev.event_id, domain=domain, tags=tags, state=state, hibernate=hibernate,
+                card_type=card_type, title=title, foresight_note=foresight_note,
+                foresight_until=foresight_until, now_iso=ts,
+            )
 
-        # Consume staged note only after archival succeeds
-        if event_note is not None:
-            self._caps.pop_event_note(ev.event_id)
+            # Consume staged note only after archival succeeds
+            if event_note is not None:
+                self._caps.pop_event_note(ev.event_id)
 
-        self._apply_tepa_and_links(
-            new_card,
-            llm_data=data,
-            unseen_domain_candidates=unseen_domain_candidates,
-            ts=ts,
-            metrics=metrics,
-            superseded_cards=superseded_cards,
-            revoked_cards=revoked_cards,
-            superseded_seen=superseded_seen,
-            revoked_seen=revoked_seen,
-        )
+            self._apply_tepa_and_links(
+                new_card, llm_data=data, allowed_candidate_ids=allowed_candidate_ids, ts=ts,
+                superseded_cards=superseded_cards, revoked_cards=revoked_cards,
+                superseded_seen=superseded_seen, revoked_seen=revoked_seen,
+            )
+        self._caps._engine.audit.sync_sidecar_anchor()
         return new_card
 
     def _process_single_backfill(
@@ -716,7 +711,7 @@ class ArchivistAgent:
         ]
         search_blob = "\n".join([reason, *turn_texts])
         initial_candidates = self._collect_candidate_active_cards(search_blob, existing_tags)
-        initial_candidate_ids = {c.card_id for c in initial_candidates}
+        allowed_candidate_ids = {c.card_id for c in initial_candidates}
 
         payload: dict[str, Any] = {
             "task": "backfill",
@@ -781,51 +776,65 @@ class ArchivistAgent:
 
         post_candidates = self._caps.recall_level1(domain, tags, min_tag_hits=1, top_k=6)
         unseen_domain_candidates = [
-            c for c in post_candidates if c.card_id not in initial_candidate_ids
+            c for c in post_candidates if c.card_id not in allowed_candidate_ids
         ]
 
-        new_card = self._caps.create_card(
-            domain=domain,
-            card_type=card_type,
-            title=title,
-            state=state,
-            tags=tags,
-            spans=(span,),
-            foresight_note=foresight_note,
-            foresight_until=foresight_until,
-            valid_from=ts,
-            created_at=ts,
-            updated_at=ts,
+        data = self._check_conflicts(
+            {"domain": domain, "card_type": card_type, "title": title,
+             "tags": tags, "summary": state["summary"], "valid_from": ts},
+            data, unseen_domain_candidates, allowed_candidate_ids, metrics,
         )
+        with self._caps._engine.db.transaction(immediate=True) as conn:
+            if conn.execute(
+                "SELECT 1 FROM pending_backfills WHERE backfill_id = ? AND status = 'pending'", (backfill_id,),
+            ).fetchone() is None:
+                return None
+            new_card = self._caps.create_card(
+                domain=domain, card_type=card_type, title=title, state=state,
+                tags=tags, spans=(span,), foresight_note=foresight_note,
+                foresight_until=foresight_until, valid_from=ts, created_at=ts, updated_at=ts,
+            )
 
-        self._apply_tepa_and_links(
-            new_card,
-            llm_data=data,
-            unseen_domain_candidates=unseen_domain_candidates,
-            ts=ts,
-            metrics=metrics,
-            superseded_cards=superseded_cards,
-            revoked_cards=revoked_cards,
-            superseded_seen=superseded_seen,
-            revoked_seen=revoked_seen,
-        )
+            self._apply_tepa_and_links(
+                new_card, llm_data=data, allowed_candidate_ids=allowed_candidate_ids, ts=ts,
+                superseded_cards=superseded_cards, revoked_cards=revoked_cards,
+                superseded_seen=superseded_seen, revoked_seen=revoked_seen,
+            )
 
-        self._caps.resolve_backfill(
-            backfill_id,
-            status="done",
-            increment_attempts=True,
-            now_iso=ts,
-        )
+            self._caps.resolve_backfill(
+                backfill_id, status="done", increment_attempts=True, now_iso=ts,
+            )
+        self._caps._engine.audit.sync_sidecar_anchor()
         return new_card.card_id
+
+    def _check_conflicts(
+        self, preview: Mapping[str, Any], data: Mapping[str, Any],
+        candidates: list[MemoryCard], allowed_candidate_ids: set[str], metrics: dict[str, Any],
+    ) -> Mapping[str, Any]:
+        single_sup = data.get("supersede_card_id")
+        if candidates and not (
+            (isinstance(single_sup, str) and single_sup.strip())
+            or _extract_str_list(data.get("supersede_card_ids"))
+            or _extract_str_list(data.get("revoke_card_ids"))
+        ):
+            allowed_candidate_ids.update(c.card_id for c in candidates)
+            result = self._call_shadow({
+                "task": "conflict_check", "new_card": dict(preview),
+                "existing_active_cards": [_serialize_card_brief(c) for c in candidates],
+            }, metrics=metrics)
+            return {**data, **result.data, "related_card_ids": _merge_list_unique(
+                _extract_str_list(data.get("related_card_ids")),
+                _extract_str_list(result.data.get("related_card_ids")),
+            )}
+        return data
 
     def _apply_tepa_and_links(
         self,
         new_card: MemoryCard,
         *,
         llm_data: Mapping[str, Any],
-        unseen_domain_candidates: list[MemoryCard],
+        allowed_candidate_ids: set[str],
         ts: str,
-        metrics: dict[str, Any],
         superseded_cards: list[str],
         revoked_cards: list[str],
         superseded_seen: set[str],
@@ -841,34 +850,6 @@ class ArchivistAgent:
 
         revoke_ids = _extract_str_list(llm_data.get("revoke_card_ids"))
         related_ids = _extract_str_list(llm_data.get("related_card_ids"))
-
-        # If final domain/tags revealed active cards that weren't shown in the first pass,
-        # run one focused conflict-check turn under the exact same locked L0 prefix.
-        if unseen_domain_candidates and not supersede_ids and not revoke_ids:
-            conflict_payload = {
-                "task": "conflict_check",
-                "new_card": _serialize_card_brief(new_card),
-                "existing_active_cards": [
-                    _serialize_card_brief(c)
-                    for c in unseen_domain_candidates
-                    if c.card_id != new_card.card_id
-                ],
-            }
-            if conflict_payload["existing_active_cards"]:
-                check_res = self._call_shadow(conflict_payload, metrics=metrics)
-                check_data = check_res.data
-                chk_sup = check_data.get("supersede_card_id")
-                if isinstance(chk_sup, str) and chk_sup.strip():
-                    supersede_ids.append(chk_sup.strip())
-                for sid in _extract_str_list(check_data.get("supersede_card_ids")):
-                    if sid not in supersede_ids:
-                        supersede_ids.append(sid)
-                for rid in _extract_str_list(check_data.get("revoke_card_ids")):
-                    if rid not in revoke_ids:
-                        revoke_ids.append(rid)
-                for rel in _extract_str_list(check_data.get("related_card_ids")):
-                    if rel not in related_ids:
-                        related_ids.append(rel)
 
         from collections.abc import Mapping as _Mapping
 
@@ -890,6 +871,11 @@ class ArchivistAgent:
             existing = self._caps.get_card(old_id)
             if existing is None or existing.lifecycle_status != "active":
                 continue
+            if existing.domain != new_card.domain or old_id not in allowed_candidate_ids:
+                logging.getLogger(__name__).warning("Rejected supersede %s: domain=%s/%s, candidate=%s",
+                    old_id, existing.domain, new_card.domain, old_id in allowed_candidate_ids,
+                )
+                continue
             supersede_res = self._caps.supersede_card(old_id, new_card, now_iso=ts)
             if _is_l1_blocked_or_pending(supersede_res):
                 continue
@@ -906,6 +892,11 @@ class ArchivistAgent:
                 continue
             existing = self._caps.get_card(old_id)
             if existing is None or existing.lifecycle_status != "active":
+                continue
+            if existing.domain != new_card.domain or old_id not in allowed_candidate_ids:
+                logging.getLogger(__name__).warning("Rejected revoke %s: domain=%s/%s, candidate=%s",
+                    old_id, existing.domain, new_card.domain, old_id in allowed_candidate_ids,
+                )
                 continue
             revoke_res = self._caps.revoke_card(old_id, now_iso=ts)
             if revoke_res and not _is_l1_blocked_or_pending(revoke_res):

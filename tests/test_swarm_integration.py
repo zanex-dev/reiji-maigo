@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from typing import Any
 from unittest import mock
@@ -142,6 +143,60 @@ class _FakeKernel:
 
 
 class TestSwarmCoordinatorAndPulse(unittest.TestCase):
+    def test_close_timeout_retains_worker_until_exit(self) -> None:
+        entered, release = threading.Event(), threading.Event()
+        def slow_model(_s, _u):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return {"operations": []}
+        with tempfile.TemporaryDirectory() as tmp, ReijiMemoryEngine(home=tmp, load_plugins=False) as engine:
+            coord = SwarmCoordinator(engine, runner=slow_model, async_scribe=True, debounce_sec=0)
+            try:
+                coord.on_turn_completed("slow", "user", "Slow worker evidence")
+                self.assertTrue(entered.wait(2))
+                worker = coord.async_worker
+                self.assertIs(coord.close(timeout=0.01), False)
+                self.assertIs(coord.async_worker, worker)
+            finally:
+                release.set()
+                self.assertIs(coord.close(timeout=5), True)
+            self.assertIsNone(coord.async_worker)
+
+    def test_read_only_pulse_never_initializes_or_writes_and_detects_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, ReijiMemoryEngine(home=tmp, load_plugins=False, disable_plugins=False) as engine:
+            coord = SwarmCoordinator(engine, runner=lambda _s, _u: {})
+            with engine.db.transaction() as conn:
+                conn.execute("DROP TABLE swarm_telemetry")
+                conn.execute("DROP TABLE pool_event_notes")
+            for seeded in (False, True):
+                if seeded:
+                    with engine.db.transaction() as conn:
+                        conn.execute("CREATE TABLE swarm_telemetry (id INTEGER PRIMARY KEY, role TEXT, action TEXT, metrics_json TEXT, created_at TEXT)")
+                        conn.execute("INSERT INTO swarm_telemetry VALUES (1, 'scribe', 'digest', ?, '')",
+                                     (json.dumps({"prefix_sha256": "wrong"}),))
+                with engine.db.transaction() as conn:
+                    conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+                    before = {p.relative_to(tmp): p.read_bytes() for p in Path(tmp).rglob("*") if p.is_file()}
+                    conn.execute("PRAGMA query_only=ON")
+                    try:
+                        with mock.patch("reiji_maigo.swarm.coordinator.ensure_swarm_tables", side_effect=AssertionError("DDL")):
+                            pulse = coord.pulse_summary(read_only=True)
+                            banner = coord.render_pulse_banner(read_only=True)
+                    finally:
+                        conn.execute("PRAGMA query_only=OFF")
+                    self.assertEqual(before, {p.relative_to(tmp): p.read_bytes() for p in Path(tmp).rglob("*") if p.is_file()})
+                self.assertEqual(pulse["l0_cache"]["locked"], not seeded)
+                self.assertEqual(pulse["l0_cache"]["mismatch_count"], int(seeded))
+                self.assertIn("DRIFT DETECTED" if seeded else "100% LOCKED", banner)
+            for disabled in (True, False):
+                engine.kernel.plugins_disabled = disabled
+                engine.kernel.disabled_plugins = frozenset() if disabled else frozenset({"roi_ledger", "epoch_vault"})
+                with mock.patch("reiji_maigo.plugins.roi_ledger.RoiLedger") as roi, mock.patch("reiji_maigo.plugins.epoch_vault.EpochColdVault") as vault:
+                    self.assertEqual(coord.pulse_summary()["economics"]["entries_count"], 0)
+                    roi.assert_not_called()
+                    vault.assert_not_called()
+            coord.close()
+
     def test_swarm_package_exports_complete(self) -> None:
         for sym in (
             "SwarmCoordinator",

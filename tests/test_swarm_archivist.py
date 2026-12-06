@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from reiji_maigo.core.contracts import SourceSpan
 from reiji_maigo.engine import ReijiMemoryEngine
@@ -52,6 +53,52 @@ class TestArchivistAgent(unittest.TestCase):
             ArchivistAgent(self.archivist_caps, runner, max_dormant_nights=0)
         with self.assertRaises(ValueError):
             ArchivistAgent(self.archivist_caps, runner, backfill_limit=-1)
+
+    def test_tepa_rejects_cross_domain_and_unshown_targets(self) -> None:
+        tid = self.engine.append_turn("boundary", "user", "Finished project")
+        span = SourceSpan("boundary", tid, tid)
+        targets = [self.engine.cards.create_card(
+            domain=domain, card_type="fact", title="Old", state={}, tags=[domain], spans=[span],
+        ) for domain in ("infra", "proj")]
+        ev = self.scribe.create_event("Finished project", "Done", span, scope="quest")
+        self.scribe.update_status(ev.event_id, "done")
+        agent = ArchivistAgent(self.archivist_caps, CallableFlashRunner(lambda _s, _u: {
+            "domain": "proj", "tags": ["new"],
+            "supersede_card_ids": [c.card_id for c in targets],
+            "revoke_card_ids": [c.card_id for c in targets],
+        }))
+        with patch.object(agent, "_collect_candidate_active_cards", return_value=[targets[0]]):
+            with self.assertLogs("reiji_maigo.swarm.archivist", level="WARNING"):
+                report = agent.curate_midnight()
+        self.assertEqual((report.superseded_cards, report.revoked_cards), ((), ()))
+        self.assertEqual([self.engine.cards.get_card(c.card_id).lifecycle_status for c in targets],
+                         ["active", "active"])
+
+    def test_backfill_failure_rolls_back_and_stale_retry_creates_no_duplicate(self) -> None:
+        self.engine.append_turn("backfill", "user", "Atomic backfill evidence")
+        self.engine.cards.deep_slice_level3("Atomic backfill", limit=1, pad=0)
+        item = self.archivist_caps.list_pending_backfills()[0]
+        def model(_system, _prompt):
+            with self.engine.db.read_connection() as conn:
+                self.assertFalse(conn.in_transaction)
+            return {"domain": "proj", "tags": ["atomic"]}
+
+        agent = ArchivistAgent(self.archivist_caps, CallableFlashRunner(model))
+        with patch.object(ArchivistCapabilities, "resolve_backfill", side_effect=RuntimeError("resolve failed")):
+            with self.assertRaisesRegex(RuntimeError, "resolve failed"):
+                agent.curate_midnight()
+        with self.engine.db.read_connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM memory_cards").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM card_seals").fetchone()[0], 0)
+        self.assertEqual(self.archivist_caps.list_pending_backfills()[0]["attempts"], 0)
+        self.assertEqual(len(agent.curate_midnight().backfilled_cards), 1)
+        self.assertIsNone(agent._process_single_backfill(
+            item, ts="2026-12-06T00:00:00+00:00", metrics=dict(
+                llm_calls=0, prompt_tokens=0, completion_tokens=0, cached_l0_tokens=0),
+            superseded_cards=[], revoked_cards=[], superseded_seen=set(), revoked_seen=set(),
+        ))
+        with self.engine.db.read_connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM memory_cards").fetchone()[0], 1)
 
     def test_long_chain_compaction_shortens_steps_and_preserves_spans_losslessly(self) -> None:
         base_ts = "2026-11-27T10:00:00+00:00"
@@ -505,6 +552,8 @@ class TestArchivistAgent(unittest.TestCase):
             self.assertEqual(system, ARCHIVIST_L0_PREFIX)
             body = json.loads(prompt)
             tasks_seen.append(body["task"])
+            with self.engine.db.read_connection() as conn:
+                self.assertFalse(conn.in_transaction)
             if body["task"] == "archive":
                 return {
                     "domain": "life",
@@ -539,6 +588,7 @@ class TestArchivistAgent(unittest.TestCase):
             ["stopped espresso", "prefers oolong", "brew at 90C"],
         )
         self.assertEqual(self.engine.cards.get_card(target_old.card_id).lifecycle_status, "superseded")
+        self.assertTrue(self.engine.audit.verify_chain()["ok"])
 
 
 if __name__ == "__main__":
