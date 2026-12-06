@@ -60,6 +60,123 @@ def _decode_lsp_stream(raw: bytes) -> list[dict]:
 
 
 class TestReijiMcpStdioBridge(unittest.TestCase):
+    def test_frame_limits_stop_before_tail_for_binary_and_utf8_text(self) -> None:
+        for wire, style in ((b'{"padding":"' + b'x' * 80 + b'"}\n', 'ndjson'),
+                            ('{"padding":"' + '\u96f6' * 25 + '"}\n', 'ndjson'),
+                            (b'X: ' + b'x' * 80 + b'\r\n\r\n{}', 'lsp'),
+                            (b'Content-Length: 2\r\nX: ' + b'x' * 80 + b'\r\n\r\n{}', 'lsp'),
+                            (b'Content-Length: 2\r\n' + b'X: a\r\n' * 8 + b'\r\n{}', 'lsp'),
+                            (b'Content-Length: 33\r\n\r\n' + b'x' * 33, 'lsp')):
+            for framing in (style, 'auto'):
+                with self.subTest(wire=wire, framing=framing):
+                    stream = io.BytesIO(wire + b'\n{}\n') if isinstance(wire, bytes) else io.StringIO(wire + '\n{}\n')
+                    output = io.BytesIO()
+                    with ReijiMcpServer(engine=self.engine, max_message_bytes=32) as server:
+                        with mock.patch.object(stream, 'readline', wraps=stream.readline) as read, contextlib.redirect_stderr(io.StringIO()):
+                            self.assertEqual(server.serve_stdio(stream, output, framing=framing), 1)
+                        self.assertTrue(all(call.args and 0 < call.args[0] <= 33 for call in read.call_args_list))
+                    self.assertLessEqual(stream.tell(), 33)
+                    replies = _decode_lsp_stream(output.getvalue()) if style == 'lsp' else [json.loads(output.getvalue())]
+                    self.assertEqual(len(replies), 1)
+                    self.assertEqual(replies[0]['error']['code'], ERR_PARSE_ERROR)
+                    self.assertIn('exceeds', replies[0]['error']['message'])
+
+    def test_readonly_pulse_and_security_never_write(self) -> None:
+        from reiji_maigo.swarm.coordinator import SwarmCoordinator
+        with ReijiMemoryEngine(home=self.home / 'readonly', load_plugins=False, disable_plugins=False) as engine:
+            with SwarmCoordinator(engine) as coord, ReijiMcpServer(engine=engine, coordinator=coord, read_only=True) as server:
+                engine.append_turn('readonly', 'user', 'credential sk-testtoken1234567890abcd')
+                expected_security = engine.security_summary()
+                with engine.db.transaction() as conn:
+                    conn.execute("INSERT INTO swarm_telemetry(role, action, metrics_json, created_at) VALUES ('scribe', 'digest', '{\"prompt_tokens\":1000}', '')")
+                with engine.db.read_connection() as conn, mock.patch('reiji_maigo.engine.ensure_security_tables', side_effect=AssertionError('DDL')), mock.patch('reiji_maigo.swarm.coordinator.ensure_swarm_tables', side_effect=AssertionError('DDL')):
+                    before = conn.total_changes
+                    conn.execute('PRAGMA query_only=ON')
+                    try:
+                        requests = [('resources/read', {'uri': uri}) for uri in (
+                            'reiji://pool/snapshot', 'reiji://swarm/pulse', 'reiji://security/summary')]
+                        requests += [('tools/call', {'name': name, 'arguments': args}) for name, args in (
+                            ('reiji_swarm_pulse', {'format': ' BoTh '}),
+                            ('reiji_security_audit', {'include_entries': True}))]
+                        for method, params in requests:
+                            response = server.handle_rpc_message({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params})
+                            self.assertIn('result', response)
+                            self.assertFalse(response['result'].get('isError', False), response)
+                            item = response['result'].get('contents', response['result'].get('content'))[0]
+                            if 'security' in params.get('uri', params.get('name', '')):
+                                self.assertEqual(json.loads(item['text'])['security'], expected_security)
+                        self.assertEqual(conn.total_changes, before)
+                        self.assertIsNone(conn.execute("SELECT name FROM sqlite_master WHERE name='roi_ledger_entries'").fetchone())
+                    finally:
+                        conn.execute('PRAGMA query_only=OFF')
+                self.assertFalse((engine.home / 'epoch_vault').exists())
+
+    def test_message_limit_requires_positive_integer(self) -> None:
+        for invalid in (0, -1, True, None, 1.5, '32'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                ReijiMcpServer(engine=self.engine, max_message_bytes=invalid)
+
+    def test_readonly_pulse_preserves_existing_roi_rows(self) -> None:
+        from reiji_maigo.plugins.roi_ledger import RoiLedger
+        from reiji_maigo.swarm.coordinator import SwarmCoordinator
+        with ReijiMemoryEngine(home=self.home / 'roi', load_plugins=False, disable_plugins=False) as engine:
+            RoiLedger(engine.db)
+            with SwarmCoordinator(engine) as coord, ReijiMcpServer(engine=engine, coordinator=coord, read_only=True) as server:
+                with engine.db.transaction() as conn:
+                    conn.execute("INSERT INTO swarm_telemetry(role, action, metrics_json, created_at) VALUES ('scribe', 'digest', '{\"prompt_tokens\":1000}', '')")
+                with engine.db.read_connection() as conn:
+                    before = conn.total_changes
+                    for method, params in [('resources/read', {'uri': 'reiji://swarm/pulse'}), ('tools/call', {'name': 'reiji_swarm_pulse'})]:
+                        response = server.handle_rpc_message({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params})
+                        self.assertIn('result', response)
+                        self.assertFalse(response['result'].get('isError', False))
+                    self.assertEqual(conn.total_changes, before)
+                    self.assertEqual(conn.execute('SELECT COUNT(*) FROM roi_ledger_entries').fetchone()[0], 0)
+
+    def test_readonly_lazy_pulse_never_initializes_or_writes_tables(self) -> None:
+        from reiji_maigo.swarm.guards import ensure_swarm_tables
+        for has_swarm, has_reviews in ((False, False), (False, True), (True, False), (True, True)):
+            for query_only in (False, True):
+                for method, params in (('resources/read', {'uri': 'reiji://swarm/pulse'}),
+                                       ('tools/call', {'name': 'reiji_swarm_pulse'})):
+                    with self.subTest(swarm=has_swarm, reviews=has_reviews, query_only=query_only, method=method), ReijiMemoryEngine(home=self.home / f'{has_swarm}_{has_reviews}_{query_only}_{method.replace("/", "_")}', load_plugins=False, disable_plugins=False) as engine:
+                        model, conn = mock.Mock(spec=(), return_value={'operations': []}), engine.db._conn
+                        engine.kernel.register_providers('extractor', 'readonly_probe', model, default=True)
+                        engine.append_turn('readonly_probe', 'user', 'An undigested turn before a read-only pulse')
+                        with mock.patch.dict('os.environ', {'REIJI_FLASH_BASE_URL': '', 'REIJI_FLASH_API_KEY': ''}), mock.patch.object(engine.vault, '_read_strict', return_value=({}, True)), mock.patch.object(engine.vault, 'save', wraps=engine.vault.save) as save:
+                            if has_swarm:
+                                ensure_swarm_tables(engine.db)
+                                conn.execute("INSERT INTO swarm_telemetry(role, action, metrics_json, created_at) VALUES ('scribe', 'digest', '{}', '')")
+                                conn.commit()
+                            if not has_reviews:
+                                conn.execute('DROP TABLE mutation_reviews')
+                            files_before = {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in engine.home.iterdir() if p.is_file() and not p.name.endswith('-shm')}
+                            before, statements = conn.total_changes, []
+                            conn.execute(f'PRAGMA query_only={int(query_only)}')
+                            conn.set_trace_callback(statements.append)
+                            try:
+                                with ReijiMcpServer(engine=engine, read_only=True) as server:
+                                    self.assertIsNone(server._plugin._coordinator)
+                                    response = server.handle_rpc_message({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params})
+                                    self.assertEqual(server.coordinator.runner_source, 'kernel_extractor')
+                                    self.assertIsNone(server.coordinator.async_worker)
+                                model.assert_not_called()
+                                save.assert_not_called()
+                                self.assertEqual(engine.db.get_watermark('pool_digested'), 0)
+                                self.assertIn('result', response)
+                                result = response['result']
+                                self.assertFalse(result.get('isError', False), response)
+                                payload = json.loads(result.get('contents', result.get('content'))[0]['text'])
+                                self.assertTrue(payload['ok'])
+                                self.assertEqual(payload['summary']['telemetry_total'], int(has_swarm))
+                                self.assertEqual(payload['summary']['security']['pending_l1'], 0)
+                                self.assertEqual(conn.total_changes, before)
+                                self.assertTrue(statements and all(s.lstrip().upper().startswith(('SELECT', 'PRAGMA DATABASE_LIST', '-- SELECT')) for s in statements), statements)
+                                self.assertEqual({p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in engine.home.iterdir() if p.is_file() and not p.name.endswith('-shm')}, files_before)
+                            finally:
+                                conn.set_trace_callback(None)
+                                conn.execute('PRAGMA query_only=OFF')
+
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmpdir.cleanup)

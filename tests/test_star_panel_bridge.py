@@ -209,6 +209,38 @@ class TestBuiltinPluginRegistry(unittest.TestCase):
 
 
 class TestStarPanelBridgePlugin(unittest.TestCase):
+    def test_close_blocks_engine_resurrection_and_host_callbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch('reiji_maigo.bridges.star_panel.ReijiMemoryEngine', wraps=ReijiMemoryEngine) as factory:
+            plugin = create_plugin(home=tmp, load_plugins=False)
+            engine = plugin.engine
+            bus = engine.kernel.hooks
+            plugin.register_hooks(bus)
+            host = _MockUiHost()
+            plugin.register_ui(host)
+            plugin._ui_refresh_hooks.append(lambda: self.fail('closed UI refreshed'))
+            plugin.close()
+            plugin.close()
+            self.assertEqual(plugin._ui_refresh_hooks, [])
+            with self.assertRaisesRegex(RuntimeError, 'StarPanelBridgePlugin is closed'):
+                plugin.engine
+            bus.emit('thermal.handoff_ready', {})
+            bus.emit('pool.archived', {})
+            self.assertEqual(plugin.render_status_lines(), [])
+            self.assertEqual(host.badge_callbacks[0](), {})
+            host.radar_state_callbacks[0]({})
+            host.tabs[0]['on_refresh']()
+            self.assertEqual(factory.call_count, 1)
+
+    def test_vault_summary_maps_real_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, closing(create_plugin(home=tmp, load_plugins=False)) as plugin:
+            vault_dir = Path(tmp) / 'epoch_vault'
+            vault_dir.mkdir()
+            (vault_dir / 'epoch_index.db').touch()
+            with patch('reiji_maigo.bridges.star_panel.EpochColdVault') as vault:
+                vault.return_value.vault_summary.return_value = {'epoch_count': 1, 'sealed_cards': 3, 'sealed_turns': 5}
+                state = plugin.collect_deck_state()['vault']
+            self.assertEqual([state[key] for key in ('epochs_count', 'archived_cards_count', 'archived_turns_count')], [1, 3, 5])
+
     def test_default_plugins_and_explicit_opt_out(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.dict(
             "os.environ",
@@ -588,12 +620,19 @@ class TestStarPanelBridgePlugin(unittest.TestCase):
             "with tempfile.TemporaryDirectory() as tmp:\n"
             "    plugin = create_plugin(home=Path(tmp) / 'reiji_tk_home')\n"
             "    try:\n"
+            "        vault_dir = plugin.engine.home / 'epoch_vault'\n"
+            "        vault_dir.mkdir()\n"
+            "        (vault_dir / 'epoch_index.db').touch()\n"
+            "        vault_patch = patch('reiji_maigo.bridges.star_panel.EpochColdVault')\n"
+            "        vault = vault_patch.start()\n"
+            "        vault.return_value.vault_summary.return_value = {'epoch_count': 1, 'sealed_cards': 3, 'sealed_turns': 5}\n"
             "        _seed_pending_l1_review(plugin.engine, title='Tk Policy 1', op_kind='revoke')\n"
             "        _seed_pending_l1_review(plugin.engine, title='Tk Policy 2', op_kind='revoke')\n"
             "        host = _MockUiHost()\n"
             "        plugin.register_ui(host)\n"
             "        builder = host.tabs[0]['builder']\n"
             "        frame = builder(root)\n"
+            "        assert any(str(root.getvar(name)).startswith('Epochs: 1 | Archived: 3') for name in root.tk.call('info', 'globals', 'PY_VAR*'))\n"
             "        root.update_idletasks()\n"
             "        assert frame.winfo_manager() == 'pack', f'expected pack, got {frame.winfo_manager()!r}'\n"
             "        l1_listbox = frame._reiji_l1_listbox\n"
@@ -613,6 +652,7 @@ class TestStarPanelBridgePlugin(unittest.TestCase):
             "        assert l1_listbox.get(0) == selected\n"
             "        _seed_pending_l1_review(plugin.engine, title='Tk New Policy', op_kind='revoke')\n"
             "        frame._reiji_refresh()\n"
+            "        assert any(str(root.getvar(name)).startswith('Epochs: 1 | Archived: 3') for name in root.tk.call('info', 'globals', 'PY_VAR*'))\n"
             "        assert l1_listbox.size() == 2\n"
             "        assert l1_listbox.curselection() == (0,)\n"
             "        assert frame._reiji_status_text.cget('state') == 'disabled'\n"
@@ -629,6 +669,7 @@ class TestStarPanelBridgePlugin(unittest.TestCase):
             "        assert res_reject is not None and res_reject['status'] == 'rejected'\n"
             "        assert l1_listbox.size() == 0\n"
             "    finally:\n"
+            "        vault_patch.stop()\n"
             "        plugin.close()\n"
             "        try:\n"
             "            root.destroy()\n"

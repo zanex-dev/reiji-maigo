@@ -38,7 +38,6 @@ from reiji_maigo.swarm.guards import (
     ArchivistCapabilities,
     ScoutCapabilities,
     ScribeCapabilities,
-    build_role_capabilities,
     ensure_swarm_tables,
 )
 from reiji_maigo.swarm.runner import (
@@ -72,6 +71,7 @@ def _resolve_runner(
     explicit_runner: SwarmModelRunner | Any | None,
     *,
     env: Mapping[str, str] | None = None,
+    read_only: bool = False,
 ) -> tuple[SwarmModelRunner | None, str]:
     """Resolve a SwarmModelRunner from explicit arg, env vars, or kernel extractor."""
     if explicit_runner is not None:
@@ -92,7 +92,7 @@ def _resolve_runner(
     vault = getattr(engine, "vault", None)
     if vault is not None and callable(getattr(vault, "load", None)):
         try:
-            vault_data = vault.load(strict=False)
+            vault_data = vault.load(strict=read_only)
         except Exception:
             vault_data = {}
         if isinstance(vault_data, Mapping):
@@ -316,6 +316,7 @@ class SwarmCoordinator:
         *,
         async_scribe: bool = False,
         debounce_sec: float = 2.0,
+        read_only: bool = False,
     ) -> None:
         if engine is None or not hasattr(engine, "db"):
             raise TypeError("engine must be a ReijiMemoryEngine instance")
@@ -327,13 +328,11 @@ class SwarmCoordinator:
         self._async_scribe_requested: bool = bool(async_scribe)
         self._scribe_lock = threading.Lock()
 
-        ensure_swarm_tables(engine.db)
+        self._scribe_caps = ScribeCapabilities(engine, ensure_tables=not read_only)
+        self._scout_caps = ScoutCapabilities(engine, ensure_tables=not read_only)
+        self._archivist_caps = ArchivistCapabilities(engine, ensure_tables=not read_only)
 
-        self._scribe_caps: ScribeCapabilities = build_role_capabilities(engine, "scribe")  # type: ignore[assignment]
-        self._scout_caps: ScoutCapabilities = build_role_capabilities(engine, "scout")  # type: ignore[assignment]
-        self._archivist_caps: ArchivistCapabilities = build_role_capabilities(engine, "archivist")  # type: ignore[assignment]
-
-        resolved_runner, runner_source = _resolve_runner(engine, runner)
+        resolved_runner, runner_source = _resolve_runner(engine, runner, read_only=read_only)
         self._runner: SwarmModelRunner | None = resolved_runner
         self._runner_source: str = runner_source
 
@@ -346,7 +345,7 @@ class SwarmCoordinator:
             self._scribe = ScribeAgent(self._scribe_caps, self._runner)
             self._scout = ScoutAgent(self._scout_caps, self._runner)
             self._archivist = ArchivistAgent(self._archivist_caps, self._runner)
-            if self._async_scribe_requested:
+            if self._async_scribe_requested and not read_only:
                 self._async_worker = AsyncScribeWorker(
                     self._scribe,
                     debounce_sec=self._debounce_sec,
@@ -678,7 +677,7 @@ class SwarmCoordinator:
                                "counts": counts, "security": {
                     "audit_chain": self._engine.audit.verify_chain(),
                     "card_seals": self._engine.verify_card_seals(),
-                    "pending_l1": conn.execute("SELECT COUNT(*) FROM mutation_reviews WHERE status = 'pending'").fetchone()[0],
+                    "pending_l1": conn.execute("SELECT COUNT(*) FROM mutation_reviews WHERE status = 'pending'").fetchone()[0] if "mutation_reviews" in tables else 0,
                 }}
             else:
                 status_info = self._engine.status()

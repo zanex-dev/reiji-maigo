@@ -268,6 +268,9 @@ def _collect_vault_snapshot(
     try:
         vault = EpochColdVault(vault_dir)
         summary = dict(vault.vault_summary(engine))
+        for target, source in (("epochs_count", "epoch_count"), ("archived_cards_count", "sealed_cards"),
+                               ("archived_turns_count", "sealed_turns")):
+            summary[target] = summary.get(source, summary.get(target, 0))
         summary.setdefault("vault_dir", str(vault_dir))
         summary.setdefault("exists", True)
         summary.setdefault("cold_stubs_count", cold_stubs_count)
@@ -334,6 +337,7 @@ class StarPanelBridgePlugin:
         self._load_plugins = bool(load_plugins)
         self._engine: ReijiMemoryEngine | None = engine
         self._owns_engine: bool = engine is None
+        self._closed = False
         self._last_radar_state: dict[str, Any] = {}
         self._in_radar_tick = False
         self._ui_refresh_hooks: list[Callable[[], None]] = []
@@ -341,6 +345,8 @@ class StarPanelBridgePlugin:
         self._audit_report: dict[str, Any] = {}
 
     def _get_engine(self) -> ReijiMemoryEngine:
+        if self._closed:
+            raise RuntimeError("StarPanelBridgePlugin is closed")
         if self._engine is None:
             self._engine = ReijiMemoryEngine(
                 home=self._home,
@@ -356,6 +362,8 @@ class StarPanelBridgePlugin:
 
     def close(self) -> None:
         """Close the owned ReijiMemoryEngine instance if created by this bridge."""
+        self._closed = True
+        self._ui_refresh_hooks.clear()
         if self._engine is not None and self._owns_engine:
             self._engine.close()
             self._engine = None
@@ -363,6 +371,8 @@ class StarPanelBridgePlugin:
             self._audit_report = {}
 
     def _trigger_ui_refresh(self) -> None:
+        if self._closed:
+            return
         alive: list[Callable[[], None]] = []
         for cb in list(self._ui_refresh_hooks):
             try:
@@ -749,10 +759,14 @@ class StarPanelBridgePlugin:
         }
 
     def _header_badge_callback(self, *_args: Any, **_kwargs: Any) -> dict[str, str]:
+        if self._closed:
+            return {}
         state = self.collect_deck_state()
         return self._format_badge_from_state(state)
 
     def render_status_lines(self, *_args: Any, **_kwargs: Any) -> list[str]:
+        if self._closed:
+            return []
         return [self._header_badge_callback()["text"]]
 
     @staticmethod
@@ -768,6 +782,8 @@ class StarPanelBridgePlugin:
         ]
 
     def _on_radar_state_changed(self, state: Any) -> None:
+        if self._closed:
+            return
         if isinstance(state, Mapping):
             snapshot = dict(state)
         elif callable(getattr(state, "to_dict", None)):
@@ -1061,6 +1077,8 @@ class StarPanelBridgePlugin:
             status_var.set(f"显示 {len(card_ids)} 张记忆卡")
 
         def _refresh() -> None:
+            if self._closed:
+                return
             if not root_frame.winfo_exists():
                 raise RuntimeError("tab widget destroyed")
             _refresh_radar()

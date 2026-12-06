@@ -723,11 +723,11 @@ def _cmd_serve(engine: ReijiMemoryEngine, args: argparse.Namespace) -> int:
 def _cmd_mcp(engine: ReijiMemoryEngine, args: argparse.Namespace) -> int:
     from reiji_maigo.bridges.mcp_stdio import ReijiMcpServer
 
-    server = ReijiMcpServer(
+    with ReijiMcpServer(
         engine=engine,
         read_only=bool(getattr(args, "read_only", False)),
-    )
-    server.serve_stdio(framing=str(getattr(args, "framing", "auto") or "auto"))
+    ) as server:
+        server.serve_stdio(framing=str(getattr(args, "framing", "auto") or "auto"))
     return 0
 
 

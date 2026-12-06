@@ -10,9 +10,11 @@ from collections.abc import Mapping
 import copy
 from dataclasses import dataclass, fields as dataclass_fields, is_dataclass
 import json
+import logging
 import os
 from pathlib import Path
 import threading
+import time
 from typing import Any, Callable
 
 from reiji_maigo.core.contracts import LOCKED_DOMAINS, SourceSpan
@@ -155,7 +157,7 @@ class ReijiShinobuPlugin:
                 self._owns_engine = True
             return self._engine
 
-    def get_coordinator(self, kernel: Any = None) -> SwarmCoordinator:
+    def get_coordinator(self, kernel: Any = None, *, read_only: bool = False) -> SwarmCoordinator:
         """Lazily initialize or return the bound SwarmCoordinator."""
         with self._lifecycle_lock:
             if self._closed:
@@ -167,6 +169,7 @@ class ReijiShinobuPlugin:
                     runner=self._runner,
                     async_scribe=self._async_scribe,
                     debounce_sec=self._debounce_sec,
+                    read_only=read_only,
                 )
                 self._owns_coordinator = True
             return self._coordinator
@@ -184,7 +187,13 @@ class ReijiShinobuPlugin:
             try:
                 coordinator.auto_curate(force=True, now_iso=now_iso)
             except Exception:
-                pass
+                logging.getLogger(__name__).exception("Background archive curation failed")
+            finally:
+                with self._bg_lock:
+                    self._bg_threads = [t for t in self._bg_threads if t is not threading.current_thread() and t.is_alive()]
+                    cleanup = self._closed and not self._bg_threads
+                if cleanup:
+                    self.close(timeout=0)
 
         with self._bg_lock:
             if self._closed:
@@ -202,26 +211,41 @@ class ReijiShinobuPlugin:
 
     def close(self, *, timeout: float = 20.0) -> None:
         """Close managed coordinator and engine if owned by this plugin."""
-        with self._lifecycle_lock:
-            with self._bg_lock:
-                self._closed = True
-                pending_threads = list(self._bg_threads)
-                self._bg_threads.clear()
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._lifecycle_lock, self._bg_lock:
+            self._closed = True
+            pending_threads = list(self._bg_threads)
             coordinator = self._coordinator if self._owns_coordinator else None
-            if self._owns_coordinator:
-                self._coordinator = None
-            engine = self._engine if self._owns_engine else None
-            if self._owns_engine:
-                self._engine = None
+            engine = self._engine
+            idle = not any(t.is_alive() for t in pending_threads) and getattr(coordinator, "async_worker", None) is None
+            if idle:  # Locals retain cleanup ownership.
+                if self._owns_coordinator:
+                    self._coordinator = None
+                if self._owns_engine:
+                    self._engine = None
         current = threading.current_thread()
         for thread in pending_threads:
             if thread is not current and thread.is_alive():
-                thread.join(timeout=timeout)
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        exited = idle
         try:
-            if coordinator is not None:
-                coordinator.close(timeout=timeout)
+            remaining = max(0.0, timeout) if idle else max(0.0, deadline - time.monotonic())
+            exited = coordinator is None or coordinator.close(timeout=remaining) is not False
         finally:
-            if engine is not None:
+            with self._lifecycle_lock, self._bg_lock:
+                if idle and not exited:
+                    self._coordinator, self._engine = coordinator, engine
+                if exited and not any(t.is_alive() for t in self._bg_threads):
+                    if not idle:
+                        engine = self._engine if self._owns_engine else None
+                    if self._owns_engine:
+                        self._engine = None
+                    if self._owns_coordinator:
+                        self._coordinator = None
+                    self._bg_threads.clear()
+                else:
+                    engine = None
+            if engine is not None and self._owns_engine:
                 engine.close()
 
     def __del__(self) -> None:
@@ -234,7 +258,7 @@ class ReijiShinobuPlugin:
     # Tool builders
     # ------------------------------------------------------------------
 
-    def build_tools(self, kernel: Any = None) -> list[Any]:
+    def build_tools(self, kernel: Any = None, *, read_only: bool = False) -> list[Any]:
         """Construct the four tail-end memory tools as ToolSpec-compatible objects."""
         spec_cls = _resolve_tool_spec_cls()
         engine = self.get_engine(kernel)
@@ -429,13 +453,13 @@ class ReijiShinobuPlugin:
             )
 
         def handle_swarm_pulse(*, format: str = "both") -> str:
-            coordinator = self.get_coordinator()
+            coordinator = self.get_coordinator(read_only=read_only)
             fmt = str(format).strip().lower()
             payload: dict[str, Any] = {"ok": True}
             if fmt in ("summary", "both"):
-                payload["summary"] = coordinator.pulse_summary()
+                payload["summary"] = coordinator.pulse_summary(read_only=read_only)
             if fmt in ("banner", "both"):
-                payload["banner"] = coordinator.render_pulse_banner()
+                payload["banner"] = coordinator.render_pulse_banner(read_only=read_only)
             if fmt not in ("summary", "banner", "both"):
                 raise ValueError(f"Unsupported format {format!r}; expected summary/banner/both")
             return json.dumps(payload, ensure_ascii=False)
@@ -469,8 +493,40 @@ class ReijiShinobuPlugin:
         ) -> str:
             engine = self.get_engine()
             safe_limit = max(0, int(limit))
-            summary = engine.security_summary()
             seals = engine.verify_card_seals()
+            if read_only:
+                with engine.db.read_connection() as conn:
+                    actions = dict(conn.execute("SELECT action, COUNT(*) FROM audit_chain GROUP BY action"))
+                    details = conn.execute("SELECT detail_json FROM audit_chain WHERE action='turn_sanitized'").fetchall()
+                    redacted = blindfolded = 0
+                    for row in details:
+                        try:
+                            detail = json.loads(row[0] or '{}')
+                        except json.JSONDecodeError:
+                            detail = {}
+                        redacted += int(detail.get('redaction_count') or 0)
+                        blindfolded += int(detail.get('blindfold_count') or 0)
+                    pending = conn.execute("SELECT COUNT(*) FROM mutation_reviews WHERE status='pending'").fetchone()[0]
+                blocked = sum(count for action, count in actions.items() if action.lower().startswith('mutation_blocked:'))
+                summary = {
+                    'redactions': redacted + blindfolded,
+                    'redacted_secrets': redacted,
+                    'blindfolded_paths': blindfolded,
+                    'sanitized_turns': len(details),
+                    'poison_detected': actions.get('poison_detected', 0),
+                    'l2_blocked': blocked,
+                    'poison_blocked': actions.get('poison_detected', 0) + blocked,
+                    'pending_l1': pending,
+                    'audit_chain': engine.audit.verify_chain(),
+                    'card_seals': {
+                        'ok': seals['ok'], 'checked': seals['checked'], 'sealed': seals['sealed'],
+                        'tampered_count': len(seals['tampered']),
+                        'unsealed_count': len(seals['unsealed']),
+                        'orphan_count': len(seals['orphan_seals']),
+                    },
+                }
+            else:
+                summary = engine.security_summary()
             pending_reviews = engine.approval_gate.list_reviews(
                 status="pending",
                 limit=safe_limit,

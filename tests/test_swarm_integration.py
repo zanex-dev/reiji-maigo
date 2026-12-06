@@ -399,6 +399,80 @@ class TestSwarmCLIAndSubprocess(unittest.TestCase):
 
 
 class TestShinobuSwarmBridge(unittest.TestCase):
+    def test_close_timeout_preserves_database_until_archive_finishes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = create_plugin(home=tmp, runner=_make_tri_worker_runner(), load_plugins=False)
+            coord = plugin.get_coordinator()
+            engine = plugin.get_engine()
+            entered, release = threading.Event(), threading.Event()
+            errors = []
+            def curate(**kwargs):
+                entered.set()
+                release.wait(5)
+                try:
+                    engine.append_turn('close-test', 'user', 'archive finished')
+                except Exception as exc:
+                    errors.append(exc)
+            with mock.patch.object(coord, 'auto_curate', side_effect=curate), mock.patch.object(engine, 'close', wraps=engine.close) as close:
+                plugin._spawn_archive_curate(coord)
+                worker = plugin._bg_threads[0]
+                try:
+                    self.assertTrue(entered.wait(2))
+                    plugin.close(timeout=0)
+                    close.assert_not_called()
+                    self.assertIs(plugin._engine, engine)
+                    self.assertIs(plugin._coordinator, coord)
+                    self.assertIn(worker, plugin._bg_threads)
+                    self.assertIsNone(plugin._spawn_archive_curate(coord))
+                    with self.assertRaises(RuntimeError):
+                        plugin.get_engine()
+                finally:
+                    release.set()
+                    worker.join(5)
+                    self.assertIsNone(plugin._engine)
+                    plugin.close(timeout=2)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(errors, [])
+                close.assert_called_once_with()
+                self.assertIsNone(plugin._engine)
+
+    def test_close_preserves_worker_ownership_and_external_resources(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = create_plugin(home=tmp, load_plugins=False)
+            coord, engine = plugin.get_coordinator(), plugin.get_engine()
+            with mock.patch.object(coord, '_async_worker', object()), mock.patch.object(coord, 'close', side_effect=RuntimeError('worker stop failed')), mock.patch.object(engine, 'close') as close:
+                with self.assertRaisesRegex(RuntimeError, 'worker stop failed'):
+                    plugin.close(timeout=0)
+                self.assertIs(plugin._engine, engine)
+                self.assertIs(plugin._coordinator, coord)
+                close.assert_not_called()
+            with mock.patch.object(coord, 'close', side_effect=[False, True]), mock.patch.object(engine, 'close', wraps=engine.close) as close:
+                plugin.close(timeout=0)
+                close.assert_not_called()
+                self.assertIs(plugin._coordinator, coord)
+                self.assertIs(plugin._engine, engine)
+                plugin.close(timeout=2)
+                close.assert_called_once_with()
+            with ReijiMemoryEngine(home=tmp, load_plugins=False) as shared, SwarmCoordinator(shared) as external:
+                plugin = create_plugin(coordinator=external)
+                with mock.patch.object(shared, 'close') as engine_close, mock.patch.object(external, 'close') as coord_close:
+                    plugin.close(timeout=0)
+                    engine_close.assert_not_called()
+                    coord_close.assert_not_called()
+
+    def test_close_shares_one_deadline_across_threads_and_coordinator(self) -> None:
+        plugin = create_plugin(load_plugins=False)
+        first, second, coord = mock.Mock(), mock.Mock(), mock.Mock()
+        coord.close.return_value = False
+        plugin._bg_threads = [first, second]
+        plugin._coordinator = coord
+        with mock.patch('reiji_maigo.bridges.shinobu.time.monotonic', side_effect=[100, 101, 102, 103]):
+            plugin.close(timeout=4)
+        first.join.assert_called_once_with(timeout=3)
+        second.join.assert_called_once_with(timeout=2)
+        coord.close.assert_called_once_with(timeout=1)
+        plugin._bg_threads.clear()
+
     def test_shinobu_tools_and_closed_loop_hooks(self) -> None:
         runner = _make_tri_worker_runner()
         with tempfile.TemporaryDirectory() as tmp:

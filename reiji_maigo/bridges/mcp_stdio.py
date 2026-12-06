@@ -171,13 +171,18 @@ def _is_binary_stream(stream: Any) -> bool:
     return not isinstance(stream, io.TextIOBase)
 
 
-def _read_line_bytes(stream: Any, binary: bool) -> bytes:
-    chunk = stream.readline()
-    if not chunk:
-        return b""
+def _read_line_bytes(stream: Any, binary: bool, max_bytes: int = MAX_MESSAGE_BYTES) -> bytes:
     if binary:
-        return bytes(chunk)
-    return str(chunk).encode("utf-8")
+        return bytes(stream.readline(max_bytes + 1))
+    buf = bytearray()
+    while len(buf) <= max_bytes:
+        chunk = stream.readline(max(1, (max_bytes - len(buf)) // 4 + 1))
+        if not chunk:
+            break
+        buf.extend(chunk.encode("utf-8"))
+        if chunk.endswith("\n"):
+            break
+    return bytes(buf)
 
 
 def _read_exact_bytes(stream: Any, length: int, binary: bool) -> bytes:
@@ -236,6 +241,7 @@ def _read_next_frame(
     *,
     framing: str,
     binary: bool,
+    max_message_bytes: int = MAX_MESSAGE_BYTES,
 ) -> tuple[str, bytes | None, str | None] | None:
     """Read the next framed JSON payload from ``stream``.
 
@@ -245,9 +251,12 @@ def _read_next_frame(
         - ``(detected_style, None, error_message)`` on framing error.
     """
     while True:
-        first_line = _read_line_bytes(stream, binary)
+        first_line = _read_line_bytes(stream, binary, max_message_bytes)
         if not first_line:
             return None
+        if len(first_line) > max_message_bytes:
+            style = "lsp" if framing == "lsp" or (framing == "auto" and _looks_like_header_line(first_line)) else "ndjson"
+            return (style, None, f"Frame line exceeds maximum allowed size: {max_message_bytes}")
         if first_line.strip():
             break
 
@@ -257,6 +266,7 @@ def _read_next_frame(
 
     headers: dict[str, str] = {}
     current_line = first_line
+    header_bytes = len(first_line)
     while True:
         stripped = current_line.strip()
         if not stripped:
@@ -268,7 +278,10 @@ def _read_next_frame(
         val = raw_val.decode("ascii", errors="replace").strip()
         headers[key] = val
 
-        current_line = _read_line_bytes(stream, binary)
+        current_line = _read_line_bytes(stream, binary, max_message_bytes - header_bytes)
+        header_bytes += len(current_line)
+        if header_bytes > max_message_bytes:
+            return ("lsp", None, f"LSP header size exceeds maximum allowed size: {max_message_bytes}")
         if not current_line:
             return ("lsp", None, "Unexpected EOF while reading LSP headers")
 
@@ -281,11 +294,11 @@ def _read_next_frame(
         return ("lsp", None, f"Invalid Content-Length header: {length_raw!r}")
     if content_length < 0:
         return ("lsp", None, f"Negative Content-Length header: {content_length}")
-    if content_length > MAX_MESSAGE_BYTES:
+    if content_length > max_message_bytes:
         return (
             "lsp",
             None,
-            f"Content-Length exceeds maximum allowed size: {content_length} > {MAX_MESSAGE_BYTES}",
+            f"Content-Length exceeds maximum allowed size: {content_length} > {max_message_bytes}",
         )
 
     payload = _read_exact_bytes(stream, content_length, binary)
@@ -314,7 +327,11 @@ class ReijiMcpServer:
         db_path: Path | str | None = None,
         coordinator: SwarmCoordinator | None = None,
         read_only: bool = False,
+        max_message_bytes: int = MAX_MESSAGE_BYTES,
     ) -> None:
+        if isinstance(max_message_bytes, bool) or not isinstance(max_message_bytes, int) or max_message_bytes < 1:
+            raise ValueError("max_message_bytes must be a positive integer")
+        self._max_message_bytes = max_message_bytes
         self._plugin = ReijiShinobuPlugin(
             home=home,
             db_path=db_path,
@@ -337,7 +354,7 @@ class ReijiMcpServer:
 
     @property
     def coordinator(self) -> SwarmCoordinator:
-        return self._plugin.get_coordinator()
+        return self._plugin.get_coordinator(read_only=self._read_only)
 
     def close(self) -> None:
         self._plugin.close()
@@ -655,7 +672,7 @@ class ReijiMcpServer:
 
         overrides = self._mcp_tool_overrides()
         entries: dict[str, _McpToolEntry] = {}
-        for spec in self._plugin.build_tools():
+        for spec in self._plugin.build_tools(read_only=self._read_only):
             name = str(spec.name)
             meta = overrides.get(name, {})
             handler = (
@@ -953,24 +970,16 @@ class ReijiMcpServer:
             return json.dumps(
                 {
                     "ok": True,
-                    "summary": coord.pulse_summary(),
-                    "banner": coord.render_pulse_banner(),
+                    "summary": coord.pulse_summary(read_only=self._read_only),
+                    "banner": coord.render_pulse_banner(read_only=self._read_only),
                 },
                 ensure_ascii=False,
             )
 
         def read_security_summary() -> str:
-            eng = self.engine
-            summary = eng.security_summary()
-            seals = eng.verify_card_seals()
-            return json.dumps(
-                {
-                    "ok": bool(summary["audit_chain"]["ok"] and seals["ok"]),
-                    "security": summary,
-                    "card_seals": seals,
-                },
-                ensure_ascii=False,
-            )
+            payload = json.loads(self._get_tools()["reiji_security_audit"].handler())
+            return json.dumps({key: payload[key] for key in ("ok", "security", "card_seals")},
+                              ensure_ascii=False)
 
         resources = [
             _McpResourceEntry(
@@ -1232,7 +1241,8 @@ class ReijiMcpServer:
         out_binary = _is_binary_stream(writer)
 
         while True:
-            frame = _read_next_frame(reader, framing=framing_norm, binary=in_binary)
+            frame = _read_next_frame(reader, framing=framing_norm, binary=in_binary,
+                                     max_message_bytes=self._max_message_bytes)
             if frame is None:
                 return 0
 
@@ -1243,6 +1253,8 @@ class ReijiMcpServer:
                 _log_stderr(f"Framing error: {frame_error}")
                 err_resp = _jsonrpc_error(None, ERR_PARSE_ERROR, f"Parse error: {frame_error}")
                 self._emit_response(writer, err_resp, style=reply_style, binary=out_binary)
+                if frame_error is not None and "exceeds" in frame_error:
+                    return 1
                 continue
 
             try:

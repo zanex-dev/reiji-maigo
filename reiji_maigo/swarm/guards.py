@@ -215,10 +215,11 @@ class _BaseCapabilities:
     ROLE: str = ""
     __slots__ = ("_engine",)
 
-    def __init__(self, engine: ReijiMemoryEngine) -> None:
+    def __init__(self, engine: ReijiMemoryEngine, *, ensure_tables: bool = True) -> None:
         if engine is None or not hasattr(engine, "db"):
             raise TypeError("engine must be a ReijiMemoryEngine instance")
-        ensure_swarm_tables(engine.db)
+        if ensure_tables:
+            ensure_swarm_tables(engine.db)
         object.__setattr__(self, "_engine", engine)
 
     def __setattr__(self, name: str, value: Any) -> None:

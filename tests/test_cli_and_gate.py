@@ -174,6 +174,26 @@ class TestReijiMemoryEngineFlow(unittest.TestCase):
 class TestBareKernelCLI(unittest.TestCase):
     """Verify bare-kernel CLI execution via subprocess with plugins disabled."""
 
+    def test_mcp_always_closes_server_and_preserves_external_engine(self) -> None:
+        from unittest import mock
+        from reiji_maigo.bridges.mcp_stdio import ReijiMcpServer
+        from reiji_maigo.cli import _cmd_mcp
+        with tempfile.TemporaryDirectory() as tmp, ReijiMemoryEngine(home=tmp, load_plugins=False) as engine:
+            for error in (None, RuntimeError('stdio failed')):
+                with (
+                    self.subTest(error=error),
+                    mock.patch.object(ReijiMcpServer, 'serve_stdio', side_effect=error, return_value=0),
+                    mock.patch.object(ReijiMcpServer, 'close', autospec=True, side_effect=ReijiMcpServer.close) as close,
+                ):
+                    args = argparse.Namespace(read_only=True, framing='ndjson')
+                    if error is None:
+                        self.assertEqual(_cmd_mcp(engine, args), 0)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'stdio failed'):
+                            _cmd_mcp(engine, args)
+                    close.assert_called_once()
+                    self.assertEqual(engine.status()['counts']['raw_turns'], 0)
+
     def _run_cli(self, args: list[str], home: Path) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ)
         env["REIJI_MAIGO_DISABLE_PLUGINS"] = "1"
