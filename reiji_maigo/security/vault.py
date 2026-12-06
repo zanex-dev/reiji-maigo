@@ -28,7 +28,9 @@ import tempfile
 import time
 import zipfile
 from collections.abc import Mapping
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 AAD_CARD: bytes = b"reiji-card-v1"
@@ -46,6 +48,7 @@ _MANIFEST_MEMBER_NAME: str = "manifest.json"
 _SQLITE_MAGIC: bytes = b"SQLite format 3\x00"
 _SAFE_INNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _HEX_64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_FILE_LOCK = Lock()
 
 __all__ = [
     "AAD_CARD",
@@ -253,6 +256,32 @@ def verify_canonical(
 
 
 # ==================== At-Rest Credential Vault ====================
+@contextmanager
+def _file_lock(path: Path):
+    """Serialize threads and processes; keep the lock file stable across callers."""
+    with _FILE_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a+b") as handle:
+            if os.name == "nt":
+                import msvcrt
+
+                # Byte-range locking also covers an empty file.
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if os.name == "nt":
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 class SecretVault:
     """Local credential vault with Win32 DPAPI / POSIX 0600 atomic writes.
 
@@ -402,19 +431,20 @@ class SecretVault:
         Uses strict loading so a corrupted vault raises ``ValueError`` instead
         of being silently overwritten with a fresh key.
         """
-        data = self.load(for_update=True)
-        existing = data.get(key_name)
-        if existing is not None:
-            if not isinstance(existing, str) or not _HEX_64_RE.fullmatch(existing):
-                raise ValueError(
-                    f"Corrupted signing key entry {key_name!r} in {self.vault_path}"
-                )
-            return bytes.fromhex(existing)
+        with _file_lock(Path(f"{self.vault_path}.lock")):
+            data = self.load(for_update=True)
+            existing = data.get(key_name)
+            if existing is not None:
+                if not isinstance(existing, str) or not _HEX_64_RE.fullmatch(existing):
+                    raise ValueError(
+                        f"Corrupted signing key entry {key_name!r} in {self.vault_path}"
+                    )
+                return bytes.fromhex(existing)
 
-        key_bytes = secrets.token_bytes(32)
-        data[key_name] = key_bytes.hex()
-        self.save(data)
-        return key_bytes
+            key_bytes = secrets.token_bytes(32)
+            data[key_name] = key_bytes.hex()
+            self.save(data)
+            return key_bytes
 
 
 # ==================== Anti-Bomb Portable Safe Bundle ====================
@@ -538,12 +568,14 @@ def _sync_audit_anchor_sidecar(db_file: Path, signing_key: bytes) -> None:
 
 def _backup_sqlite_consistent(src_db: Path, dst_db: Path) -> None:
     src_conn = sqlite3.connect(str(src_db))
-    dst_conn = sqlite3.connect(str(dst_db))
     try:
-        src_conn.backup(dst_conn)
-        dst_conn.commit()
+        dst_conn = sqlite3.connect(str(dst_db))
+        try:
+            src_conn.backup(dst_conn)
+            dst_conn.commit()
+        finally:
+            dst_conn.close()
     finally:
-        dst_conn.close()
         src_conn.close()
 
 

@@ -26,6 +26,8 @@ from uuid import uuid4
 
 from reiji_maigo.cards.card_store import CardStore
 from reiji_maigo.core.contracts import MemoryCard
+from reiji_maigo.security.sanitizer import ORIGIN_TRUST_LEVELS
+from reiji_maigo.security.vault import _file_lock
 from reiji_maigo.storage.sqlite_engine import ReijiDatabase
 
 PROTECTED_CARD_TYPES: frozenset[str] = frozenset(
@@ -336,7 +338,7 @@ class AuditChainLedger:
 
     def _migrate_legacy_anchor(self) -> None:
         """One-time anchor bootstrap for legacy databases created without audit_chain_anchor."""
-        with self._db.transaction() as conn:
+        with self._db.transaction(immediate=True) as conn:
             existing_anchor = conn.execute(
                 "SELECT head_seq, head_hash, mac FROM audit_chain_anchor WHERE id = 1"
             ).fetchone()
@@ -394,13 +396,8 @@ class AuditChainLedger:
                 """,
                 (last_seq, last_hash, anchor_mac),
             )
-            if sidecar_path is not None and not sidecar_path.exists():
-                _write_sidecar_anchor(
-                    sidecar_path,
-                    head_seq=last_seq,
-                    head_hash=last_hash,
-                    mac=anchor_mac,
-                )
+        if sidecar_path is not None and not sidecar_path.exists():
+            self.sync_sidecar_anchor()
 
     def append(
         self,
@@ -412,9 +409,9 @@ class AuditChainLedger:
         detail: Mapping[str, Any] | None = None,
         now_iso: str | None = None,
     ) -> dict[str, Any]:
-        """Append a chained audit entry binding ``seq`` and ``prev_hash`` into ``entry_hash``."""
-        with self._db.transaction() as conn:
-            return self._append_in_tx(
+        """Append an entry; outer transaction owners must sync_sidecar_anchor after commit."""
+        with self._db.transaction(immediate=True) as conn:
+            entry = self._append_in_tx(
                 conn,
                 actor=actor,
                 action=action,
@@ -423,6 +420,26 @@ class AuditChainLedger:
                 detail=detail,
                 now_iso=now_iso,
             )
+        self.sync_sidecar_anchor()
+        return entry
+
+    def sync_sidecar_anchor(self) -> None:
+        """Publish the latest committed DB anchor; defer while an outer transaction is open."""
+        if self._signing_key is None:
+            return
+        with self._db.read_connection() as conn:
+            if conn.in_transaction:
+                return
+            db_file = _resolve_db_file_path(conn)
+            if db_file is None:
+                return
+            sidecar = _sidecar_path_for_db_file(db_file)
+            with _file_lock(Path(f"{sidecar}.lock")):
+                row = conn.execute(
+                    "SELECT head_seq, head_hash, mac FROM audit_chain_anchor WHERE id = 1"
+                ).fetchone()
+                if row is not None:
+                    _write_sidecar_anchor(sidecar, **dict(row))
 
     def _append_in_tx(
         self,
@@ -435,6 +452,7 @@ class AuditChainLedger:
         detail: Mapping[str, Any] | None = None,
         now_iso: str | None = None,
     ) -> dict[str, Any]:
+        """Write only to conn; its owner must sync_sidecar_anchor after the outer commit."""
         if not isinstance(actor, str) or not actor.strip():
             raise ValueError("actor must be a non-empty string")
         if not isinstance(action, str) or not action.strip():
@@ -503,16 +521,6 @@ class AuditChainLedger:
             """,
             (next_seq, entry_hash, anchor_mac),
         )
-
-        if self._signing_key is not None:
-            db_file = _resolve_db_file_path(conn)
-            if db_file is not None:
-                _write_sidecar_anchor(
-                    _sidecar_path_for_db_file(db_file),
-                    head_seq=next_seq,
-                    head_hash=entry_hash,
-                    mac=anchor_mac,
-                )
 
         return {
             "seq": next_seq,
@@ -811,7 +819,10 @@ class AuditChainLedger:
 
 
 class MutationApprovalGate:
-    """L0/L1/L2 approval gate safeguarding protected memory cards on supersede/revoke."""
+    """L0/L1/L2 approval gate safeguarding protected memory cards on supersede/revoke.
+
+    Outer transaction owners must call ledger.sync_sidecar_anchor after commit.
+    """
 
     def __init__(
         self,
@@ -856,7 +867,7 @@ class MutationApprovalGate:
         op_kind: str,
         target_card_id: str,
         replacement_card: MemoryCard | None = None,
-        origin_trust: str = "assistant",
+        origin_trust: str | None = "assistant",
         poison_detected: bool = False,
         reason: str = "",
         now_iso: str | None = None,
@@ -871,7 +882,11 @@ class MutationApprovalGate:
 
         actor_clean = actor.strip()
         op_clean = _normalize_op_kind(op_kind)
-        trust_clean = str(origin_trust or "assistant").strip().lower()
+        if origin_trust is None:
+            origin_trust = "assistant"
+        if not isinstance(origin_trust, str) or origin_trust.strip().lower() not in ORIGIN_TRUST_LEVELS:
+            raise ValueError(f"Unsupported origin_trust {origin_trust!r}")
+        trust_clean = origin_trust.strip().lower()
         ts = _utc_now_iso() if now_iso is None else str(now_iso)
 
         if op_clean == "supersede":
@@ -940,7 +955,7 @@ class MutationApprovalGate:
                     "requires human approval"
                 )
             )
-            with self._db.transaction() as conn:
+            with self._db.transaction(immediate=True) as conn:
                 conn.execute(
                     """
                     INSERT INTO mutation_reviews (
@@ -982,6 +997,7 @@ class MutationApprovalGate:
                     },
                     now_iso=ts,
                 )
+            self._ledger.sync_sidecar_anchor()
 
             return {
                 "status": "pending_approval",
@@ -1051,6 +1067,8 @@ class MutationApprovalGate:
             raise ValueError("review_id must be a non-empty string")
         if not isinstance(cards, CardStore):
             raise TypeError("cards must be a CardStore instance")
+        if cards._db is not self._db:
+            raise ValueError("cards must use the approval gate's database connection")
         if not isinstance(approver, str) or not approver.strip():
             raise ValueError("approver must be a non-empty string")
 
@@ -1061,8 +1079,7 @@ class MutationApprovalGate:
             )
         ts = _utc_now_iso() if now_iso is None else str(now_iso)
 
-        # Phase 1: Atomically claim pending review to prevent double execution.
-        with self._db.transaction() as conn:
+        with self._db.transaction(immediate=True) as conn:
             row = conn.execute(
                 "SELECT * FROM mutation_reviews WHERE review_id = ?",
                 (review_id,),
@@ -1074,27 +1091,14 @@ class MutationApprovalGate:
                 raise ValueError(
                     f"Review {review_id!r} cannot be approved from status {current_status!r}"
                 )
-            cur = conn.execute(
-                """
-                UPDATE mutation_reviews
-                SET status = 'approving'
-                WHERE review_id = ? AND status = 'pending'
-                """,
-                (review_id,),
-            )
-            if cur.rowcount != 1:
-                raise ValueError(f"Review {review_id!r} is no longer pending")
-
             op_kind = _normalize_op_kind(str(row["op_kind"]))
             target_card_id = str(row["target_card_id"])
             requester = str(row["actor"])
             replacement_json = row["replacement_card_json"]
 
-        # Phase 2: Parse replacement payload and execute card mutation; restore pending status on failure.
-        replacement_card: MemoryCard | None = None
-        result_card: MemoryCard | None = None
-        revoked = False
-        try:
+            replacement_card: MemoryCard | None = None
+            result_card: MemoryCard | None = None
+            revoked = False
             if op_kind == "supersede":
                 if not replacement_json:
                     raise ValueError(f"Review {review_id!r} missing replacement_card_json")
@@ -1113,19 +1117,14 @@ class MutationApprovalGate:
                 revoked = cards.revoke_card(target_card_id, now_iso=ts)
                 if not revoked:
                     raise KeyError(f"Card not found: {target_card_id}")
-        except Exception:
-            self._restore_pending_review(review_id)
-            raise
 
-        # Phase 3: Atomically finalize review status and append audit chain record.
-        with self._db.transaction() as conn:
             conn.execute(
                 """
                 UPDATE mutation_reviews
                 SET status = 'approved',
                     decided_at = ?,
                     decided_by = ?
-                WHERE review_id = ? AND status = 'approving'
+                WHERE review_id = ? AND status = 'pending'
                 """,
                 (ts, approver_clean, review_id),
             )
@@ -1146,6 +1145,7 @@ class MutationApprovalGate:
                 },
                 now_iso=ts,
             )
+        self._ledger.sync_sidecar_anchor()
 
         return {
             "status": "approved",
@@ -1182,7 +1182,7 @@ class MutationApprovalGate:
         reason_clean = str(reason or "").strip()
         ts = _utc_now_iso() if now_iso is None else str(now_iso)
 
-        with self._db.transaction() as conn:
+        with self._db.transaction(immediate=True) as conn:
             row = conn.execute(
                 "SELECT * FROM mutation_reviews WHERE review_id = ?",
                 (review_id,),
@@ -1224,6 +1224,7 @@ class MutationApprovalGate:
                 },
                 now_iso=ts,
             )
+        self._ledger.sync_sidecar_anchor()
 
         return {
             "status": "rejected",
@@ -1278,17 +1279,6 @@ class MutationApprovalGate:
                     (str(status), max(0, int(limit))),
                 ).fetchall()
         return [self._row_to_review(row) for row in rows]
-
-    def _restore_pending_review(self, review_id: str) -> None:
-        with self._db.transaction() as conn:
-            conn.execute(
-                """
-                UPDATE mutation_reviews
-                SET status = 'pending'
-                WHERE review_id = ? AND status = 'approving'
-                """,
-                (review_id,),
-            )
 
     @staticmethod
     def _row_to_review(row: sqlite3.Row) -> dict[str, Any]:

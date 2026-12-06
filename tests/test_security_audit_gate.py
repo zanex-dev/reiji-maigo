@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
+import sqlite3
 import tempfile
+import threading
+import time
 import unittest
+from unittest.mock import patch
 
 from reiji_maigo.cards.card_store import CardStore
 from reiji_maigo.core.contracts import MemoryCard, SourceSpan
+from reiji_maigo.engine import ReijiMemoryEngine
+from reiji_maigo.security import audit_gate
 from reiji_maigo.security.audit_gate import (
     GENESIS_PREV_HASH,
     PROTECTED_CARD_TYPES,
@@ -49,6 +57,75 @@ class AuditChainLedgerTests(unittest.TestCase):
         self.assertTrue(
             {"audit_chain", "mutation_reviews", "card_seals"}.issubset(tables)
         )
+
+    def test_concurrent_connections_append_one_valid_chain(self) -> None:
+        ledgers = []
+        for _ in range(4):
+            db = ReijiDatabase(self.db_path)
+            self.addCleanup(db.close)
+            ledgers.append(AuditChainLedger(db, signing_key=b"shared-key"))
+        start = threading.Barrier(4)
+        compute_hash = audit_gate._compute_entry_hash
+
+        def slow_hash(**kwargs):
+            time.sleep(0.01)  # Widen the stale-head read/write race.
+            return compute_hash(**kwargs)
+
+        def append_many(ledger):
+            start.wait(timeout=5)
+            return [ledger.append("worker", "event")["seq"] for _ in range(8)]
+
+        with patch.object(audit_gate, "_compute_entry_hash", slow_hash):
+            with ThreadPoolExecutor(max_workers=4) as workers:
+                seqs = [seq for batch in workers.map(append_many, ledgers) for seq in batch]
+        self.assertEqual(sorted(seqs), list(range(1, 33)))
+        self.assertTrue(ledgers[0].verify_chain()["ok"])
+
+    def test_nested_append_defers_sidecar_until_outer_commit(self) -> None:
+        ledger = AuditChainLedger(self.db, signing_key=b"rollback-key")
+        ledger.append("worker", "committed")
+        sidecar = Path(f"{self.db_path}.audit_anchor")
+        before = sidecar.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "rollback"):
+            with self.db.transaction(immediate=True) as conn:
+                ledger.append("worker", "nested")
+                ledger._append_in_tx(conn, actor="worker", action="db-only")
+                self.assertEqual(sidecar.read_bytes(), before)
+                raise RuntimeError("rollback")
+        self.assertEqual(sidecar.read_bytes(), before)
+        self.assertEqual(ledger.verify_chain()["checked"], 1)
+        with self.db.transaction(immediate=True) as conn:
+            ledger._append_in_tx(conn, actor="worker", action="outer-commit")
+        self.assertEqual(sidecar.read_bytes(), before)
+        ledger.sync_sidecar_anchor()
+        self.assertTrue(ledger.verify_chain()["ok"])
+        self.assertEqual(ledger.verify_chain()["checked"], 2)
+
+    def test_late_sidecar_sync_cannot_overwrite_a_newer_commit(self) -> None:
+        ledger = AuditChainLedger(self.db, signing_key=b"shared-key")
+        other_db = ReijiDatabase(self.db_path)
+        self.addCleanup(other_db.close)
+        other = AuditChainLedger(other_db, signing_key=b"shared-key")
+        committed, resume = threading.Event(), threading.Event()
+        sync = ledger.sync_sidecar_anchor
+
+        def delayed_sync():
+            committed.set()
+            if not resume.wait(timeout=5):
+                raise TimeoutError("sidecar sync was not resumed")
+            sync()
+
+        with patch.object(ledger, "sync_sidecar_anchor", delayed_sync):
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                first = workers.submit(ledger.append, "worker", "first")
+                try:
+                    self.assertTrue(committed.wait(timeout=5))
+                    other.append("worker", "second")
+                finally:
+                    resume.set()
+                self.assertEqual(first.result(timeout=5)["seq"], 1)
+        self.assertTrue(other.verify_chain()["ok"])
+        self.assertEqual(other.verify_chain()["checked"], 2)
 
     def test_append_and_verify_chain_happy_path_and_hmac(self) -> None:
         ledger = AuditChainLedger(self.db)
@@ -188,6 +265,95 @@ class MutationApprovalGateTests(unittest.TestCase):
             card_id=card_id,
             valid_from="2026-11-27T08:00:00+00:00",
         )
+
+    def test_invalid_trust_cannot_bypass_admin_or_l2_checks(self) -> None:
+        card = self._create_sample_card(card_id="trust_target", card_type="core_rule")
+        for trust in ("unknown", "", "   ", 123, False, [], {}):
+            with self.subTest(trust=trust), self.assertRaises(ValueError):
+                self.gate.guard_supersede_or_revoke(
+                    self.cards, actor="human_admin", op_kind="revoke",
+                    target_card_id=card.card_id, origin_trust=trust,
+                )
+        self.assertEqual(self.cards.get_card(card.card_id), card)
+        self.assertEqual(self.gate.ledger.list_entries(), [])
+        blocked = self.gate.guard_supersede_or_revoke(
+            self.cards, actor="human_admin", op_kind="revoke",
+            target_card_id=card.card_id, origin_trust=" UNTRUSTED_EXTERNAL ",
+        )
+        self.assertEqual(blocked["tier"], "L2")
+        for trust in (None, " ASSISTANT ", " User_Verified "):
+            result = self.gate.guard_supersede_or_revoke(
+                self.cards, actor="worker", op_kind="revoke",
+                target_card_id=card.card_id, origin_trust=trust,
+            )
+            self.assertEqual(result["tier"], "L1")
+            review = self.gate.get_review(result["review_id"])
+            self.assertEqual(review["origin_trust"], "assistant" if trust is None else trust.strip().lower())
+        self.assertEqual(self.cards.get_card(card.card_id), card)
+
+    def test_failed_approval_rolls_back_cards_seals_review_and_audit(self) -> None:
+        for op in ("revoke", "supersede"):
+            with self.subTest(op=op), ReijiMemoryEngine(
+                home=Path(self._tmpdir.name) / op, load_plugins=False,
+            ) as engine:
+                old = engine.cards.create_card(
+                    "proj", "core_rule", "rule", {}, ("rule",), (_make_span(),),
+                )
+                new = replace(old, card_id="replacement", title="new rule", tags=("new",))
+                review = engine.approval_gate.guard_supersede_or_revoke(
+                    engine.cards, actor="worker", op_kind=op, target_card_id=old.card_id,
+                    replacement_card=new if op == "supersede" else None,
+                )["review_id"]
+                sidecar = Path(f"{engine.db.db_path}.audit_anchor")
+                before_sidecar = sidecar.read_bytes()
+                with engine.db.transaction() as conn:
+                    conn.execute("CREATE TEMP TRIGGER fail_anchor BEFORE INSERT ON audit_chain_anchor "
+                                 "BEGIN SELECT RAISE(ABORT, 'audit failure'); END")
+                    before_db = list(conn.iterdump())
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "audit failure"):
+                    engine.approval_gate.approve_review(review, engine.cards)
+                with engine.db.read_connection() as conn:
+                    self.assertEqual(list(conn.iterdump()), before_db)
+                self.assertEqual(engine.approval_gate.get_review(review)["status"], "pending")
+                self.assertEqual(sidecar.read_bytes(), before_sidecar)
+                self.assertTrue(engine.verify_card_seals()["ok"])
+                self.assertTrue(engine.audit.verify_chain()["ok"])
+
+    def test_outer_rollback_keeps_queue_and_rejection_sidecar_unchanged(self) -> None:
+        ledger = AuditChainLedger(self.db, signing_key=b"queue-key")
+        gate = MutationApprovalGate(self.db, ledger=ledger)
+        card = self._create_sample_card(card_id="queue_target", card_type="core_rule")
+        ledger.append("worker", "baseline")
+        sidecar = Path(f"{self.db_path}.audit_anchor")
+        for operation in ("queue", "reject"):
+            with self.subTest(operation=operation):
+                before = sidecar.read_bytes()
+                with self.assertRaisesRegex(RuntimeError, "rollback"):
+                    with self.db.transaction(immediate=True):
+                        review = gate.guard_supersede_or_revoke(
+                            self.cards, actor="worker", op_kind="revoke", target_card_id=card.card_id,
+                        )["review_id"]
+                        if operation == "reject":
+                            gate.reject_review(review)
+                        self.assertEqual(sidecar.read_bytes(), before)
+                        raise RuntimeError("rollback")
+                self.assertEqual(gate.list_reviews(status=None), [])
+                self.assertEqual(sidecar.read_bytes(), before)
+                self.assertTrue(ledger.verify_chain()["ok"])
+
+    def test_approval_refuses_another_card_database(self) -> None:
+        card = self._create_sample_card(card_id="shared_id", card_type="core_rule")
+        review = self.gate.guard_supersede_or_revoke(
+            self.cards, actor="worker", op_kind="revoke", target_card_id=card.card_id,
+        )["review_id"]
+        with ReijiDatabase() as other_db:
+            cards = CardStore(other_db)
+            other = cards.create_card("proj", "fact", "other", {}, (), (_make_span(),), card_id=card.card_id)
+            with self.assertRaisesRegex(ValueError, "database connection"):
+                self.gate.approve_review(review, cards)
+            self.assertEqual(cards.get_card(card.card_id), other)
+        self.assertEqual(self.gate.get_review(review)["status"], "pending")
+        self.assertEqual(self.cards.get_card(card.card_id), card)
 
     def test_is_protected_card_rules(self) -> None:
         companion_card = self._create_sample_card(

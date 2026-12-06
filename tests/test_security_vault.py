@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import io
 import json
 import os
 import sqlite3
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import warnings
 import zipfile
@@ -91,6 +94,43 @@ class TestDomainSeparatedCrypto(unittest.TestCase):
 
 
 class TestSecretVault(unittest.TestCase):
+    def test_concurrent_first_key_is_shared_and_lock_handle_is_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vpath = Path(td) / "nested" / "vault.json"
+            start = threading.Barrier(8)
+            original_load = SecretVault.load
+
+            def slow_load(instance, **kwargs):
+                data = original_load(instance, **kwargs)
+                time.sleep(0.02)
+                return data
+
+            def initialize(_):
+                start.wait(timeout=5)
+                return SecretVault(vpath).get_or_create_signing_key()
+
+            with mock.patch.object(SecretVault, "load", slow_load):
+                with ThreadPoolExecutor(max_workers=8) as workers:
+                    keys = list(workers.map(initialize, range(8)))
+            self.assertEqual(len(set(keys)), 1)
+            self.assertEqual(len(keys[0]), 32)
+            self.assertEqual(SecretVault(vpath).get_or_create_signing_key(), keys[0])
+            Path(f"{vpath}.lock").unlink()
+            with mock.patch.object(SecretVault, "save", side_effect=OSError("save failed")):
+                with self.assertRaisesRegex(OSError, "save failed"):
+                    SecretVault(vpath).get_or_create_signing_key(key_name="another_key")
+            Path(f"{vpath}.lock").unlink()
+
+    def test_processes_share_first_signing_key(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sv = SecretVault(Path(td) / "vault.json")
+            with ProcessPoolExecutor(max_workers=4) as workers:
+                futures = [workers.submit(sv.get_or_create_signing_key) for _ in range(8)]
+                keys = [future.result(timeout=20) for future in futures]
+            self.assertEqual(len(set(keys)), 1)
+            self.assertEqual(keys[0], sv.get_or_create_signing_key())
+            Path(f"{sv.vault_path}.lock").unlink()
+
     def test_save_and_load_roundtrip_and_at_rest_protection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             vpath = Path(td) / ".reiji_vault.json"
@@ -192,6 +232,16 @@ class TestSecretVault(unittest.TestCase):
 
 
 class TestSafeBundle(unittest.TestCase):
+    def test_backup_closes_source_when_destination_open_fails(self) -> None:
+        for error in (OSError("destination unavailable"), sqlite3.OperationalError("denied")):
+            with self.subTest(error=error):
+                source = mock.Mock(spec=sqlite3.Connection)
+                with mock.patch.object(vault.sqlite3, "connect", side_effect=[source, error]):
+                    with self.assertRaises(type(error)):
+                        vault._backup_sqlite_consistent(Path("src.db"), Path("dst.db"))
+                source.close.assert_called_once_with()
+                source.backup.assert_not_called()
+
     def test_export_import_roundtrip_and_idempotent_overwrite_policy(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
