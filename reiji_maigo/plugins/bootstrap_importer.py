@@ -309,6 +309,9 @@ class BootstrapImporter:
                 """,
                 (fp, source_kind, episode_id, turn_id, now),
             )
+        sync_anchor = getattr(getattr(self._engine, "audit", None), "sync_sidecar_anchor", None)
+        if sync_anchor is not None:
+            sync_anchor()
         return True, turn_id
 
     # ------------------------------------------------------------------

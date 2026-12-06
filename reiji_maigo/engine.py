@@ -805,6 +805,8 @@ class ReijiMemoryEngine:
             else:
                 newly_credited[card_id] = 180
 
+        with self.db.read_connection() as conn:
+            in_tx = bool(conn.in_transaction)
         with self._roi_credit_lock:
             newly_credited = {cid: tokens for cid, tokens in newly_credited.items()
                               if tokens > 0 and cid not in self._credited_card_ids}
@@ -813,7 +815,7 @@ class ReijiMemoryEngine:
             return
 
         try:
-            self.kernel.hooks.emit(
+            emit_res = self.kernel.hooks.emit(
                 "roi.window_saved",
                 {
                     "db": self.db,
@@ -821,6 +823,12 @@ class ReijiMemoryEngine:
                     "saved_tokens": sum(newly_credited.values()),
                 },
             )
+            if (in_tx or not getattr(emit_res, "ok", True) or any(
+                isinstance(r, Mapping) and r.get("ok") is False
+                for r in getattr(emit_res, "results", ())
+            )):
+                with self._roi_credit_lock:
+                    self._credited_card_ids.difference_update(newly_credited)
         except BaseException:
             with self._roi_credit_lock:
                 self._credited_card_ids.difference_update(newly_credited)

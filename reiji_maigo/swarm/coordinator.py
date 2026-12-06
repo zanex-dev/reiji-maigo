@@ -327,6 +327,7 @@ class SwarmCoordinator:
         self._debounce_sec: float = float(debounce_sec)
         self._async_scribe_requested: bool = bool(async_scribe)
         self._scribe_lock = threading.Lock()
+        self._curate_guard_tls = threading.local()
 
         self._scribe_caps = ScribeCapabilities(engine, ensure_tables=not read_only)
         self._scout_caps = ScoutCapabilities(engine, ensure_tables=not read_only)
@@ -442,7 +443,9 @@ class SwarmCoordinator:
         self._require_configured_runner("scribe")
         assert self._scribe is not None
         with self._scribe_lock:
-            return self._scribe.digest_once(now_iso=now_iso)
+            return self._scribe.digest_once(
+                now_iso=now_iso, before_commit=getattr(self._curate_guard_tls, "before_commit", None),
+            )
 
     def dispatch_scout(
         self,
@@ -462,7 +465,9 @@ class SwarmCoordinator:
         assert self._archivist is not None
         if self._async_worker is not None:
             self._async_worker.flush(timeout=5.0)
-        return self._archivist.curate_midnight(now_iso=now_iso)
+        return self._archivist.curate_midnight(
+            now_iso=now_iso, before_commit=getattr(self._curate_guard_tls, "before_commit", None),
+        )
 
     def _count_undigested_turns(self) -> tuple[int, int]:
         watermark = int(self._scribe_caps.get_watermark(DEFAULT_WATERMARK_KEY))
@@ -514,6 +519,14 @@ class SwarmCoordinator:
             return {"ok": True, "skipped": True, "reason": "locked"}
 
         stop_event, lock_lost = threading.Event(), threading.Event()
+        class _CurateLockLostError(RuntimeError):
+            pass
+
+        def _ensure_lock_owned() -> None:
+            if lock_lost.is_set() or not _refresh_curate_lock_heartbeat(lock_path, owner_token):
+                lock_lost.set()
+                raise _CurateLockLostError("Curation lock ownership lost")
+
         def heartbeat() -> None:
             while not stop_event.wait(max(0.05, min(_CURATE_LOCK_STALE_SEC / 3.0, 60.0))):
                 if not _refresh_curate_lock_heartbeat(lock_path, owner_token):
@@ -521,6 +534,7 @@ class SwarmCoordinator:
                     return
         hb_thread = threading.Thread(target=heartbeat, daemon=True)
         started = time.monotonic()
+        self._curate_guard_tls.before_commit = _ensure_lock_owned
         try:
             hb_thread.start()
             now_epoch, effective_now_iso = _parse_iso_to_epoch(now_iso)
@@ -549,6 +563,8 @@ class SwarmCoordinator:
                         return {"ok": False, "skipped": True, "reason": "lock_lost"}
                     try:
                         report = self.run_scribe_now(now_iso=now_iso)
+                    except _CurateLockLostError:
+                        raise
                     except Exception:
                         state["last_scribe_epoch"] = round(now_epoch, 3)
                         state["last_scribe_iso"] = effective_now_iso
@@ -638,7 +654,10 @@ class SwarmCoordinator:
                 "midnight_summary": midnight_summary,
                 "elapsed_ms": elapsed_ms,
             }
+        except _CurateLockLostError:
+            return {"ok": False, "skipped": True, "reason": "lock_lost"}
         finally:
+            del self._curate_guard_tls.before_commit
             stop_event.set()
             hb_thread.join(timeout=2.0)
             _release_curate_lock(lock_path, owner_token=owner_token)
@@ -863,10 +882,14 @@ class SwarmCoordinator:
 
         cold_vault_stats: dict[str, Any] = {
             "vault_dir": str(self._engine.home / "epoch_vault"),
-            "epochs_count": 0,
-            "archived_cards_count": 0,
-            "archived_turns_count": 0,
-            "cold_stubs_count": 0,
+            "exists": False,
+            "epoch_count": 0,
+            "sealed_cards": 0,
+            "sealed_turns": 0,
+            "total_bytes": 0,
+            "latest_epoch_id": None,
+            "latest_sealed_at": None,
+            "hot_stub_cards": 0,
         }
         if not kernel.plugins_disabled and "epoch_vault" not in kernel.disabled_plugins:
             try:
@@ -879,6 +902,7 @@ class SwarmCoordinator:
                     cold_vault_stats["vault_dir"] = str(vault_dir)
                     index = vault_dir / "epoch_index.db"
                     if index.is_file():
+                        cold_vault_stats["exists"] = True
                         conn = sqlite3.connect(index.as_uri() + "?mode=ro&immutable=1", uri=True)
                         try:
                             if conn.execute("SELECT 1 FROM sqlite_master WHERE name='epochs'").fetchone():

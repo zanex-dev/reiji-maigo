@@ -14,7 +14,7 @@ system prefix to perform midnight memory curation:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
@@ -361,7 +361,9 @@ class ArchivistAgent:
             "backfill_limit", backfill_limit, minimum=0
         )
 
-    def curate_midnight(self, *, now_iso: str | None = None) -> ArchivistReport:
+    def curate_midnight(
+        self, *, now_iso: str | None = None, before_commit: Callable[[], None] | None = None,
+    ) -> ArchivistReport:
         """Run a full midnight curation pass across ActivePool, CardStore, and pending_backfills."""
         t0 = time.monotonic()
         ts = _utc_now_iso() if now_iso is None else str(now_iso)
@@ -393,13 +395,15 @@ class ArchivistAgent:
 
         # 1. Deterministic drop of expired / done / overflow micro tasks (0 tokens)
         for ev in triage.get("to_drop_micro", ()):
+            if before_commit is not None:
+                before_commit()
             self._caps.update_status(ev.event_id, "dropped", now_iso=ts)
             self._caps.pop_event_note(ev.event_id)
             dropped_micro.append(ev.event_id)
 
         # 2. Lossless long-chain compaction (shortens steps while keeping 100% spans)
         for ev in triage.get("to_compact", ()):
-            self._compact_single_event(ev, metrics=metrics)
+            self._compact_single_event(ev, metrics=metrics, before_commit=before_commit)
             compacted_events.append(ev.event_id)
 
         # 3. Archive completed/aborted events into three-layer MemoryCards + TEPA
@@ -407,6 +411,7 @@ class ArchivistAgent:
             card = self._archive_single_event(
                 ev,
                 hibernate=False,
+                before_commit=before_commit,
                 ts=ts,
                 metrics=metrics,
                 superseded_cards=superseded_cards,
@@ -421,6 +426,7 @@ class ArchivistAgent:
             card = self._archive_single_event(
                 ev,
                 hibernate=True,
+                before_commit=before_commit,
                 ts=ts,
                 metrics=metrics,
                 superseded_cards=superseded_cards,
@@ -436,6 +442,7 @@ class ArchivistAgent:
             for item in pending:
                 created_id = self._process_single_backfill(
                     item,
+                    before_commit=before_commit,
                     ts=ts,
                     metrics=metrics,
                     superseded_cards=superseded_cards,
@@ -447,6 +454,8 @@ class ArchivistAgent:
                     backfilled_cards.append(created_id)
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
+        if before_commit is not None:
+            before_commit()
         self._caps.record_telemetry(
             "curate_midnight",
             {
@@ -505,6 +514,7 @@ class ArchivistAgent:
         ev: PoolEvent,
         *,
         metrics: dict[str, Any],
+        before_commit: Callable[[], None] | None = None,
     ) -> PoolEvent:
         keep_last = min(2, max(1, self._max_steps))
         if keep_last >= len(ev.steps):
@@ -526,6 +536,8 @@ class ArchivistAgent:
             parts = [p for p in (ev.checkpoint_summary.strip(), " -> ".join(older)) if p]
             checkpoint_summary = " | ".join(parts) if parts else ev.title
 
+        if before_commit is not None:
+            before_commit()
         return self._caps.compact_chain(
             ev.event_id,
             checkpoint_summary,
@@ -587,6 +599,7 @@ class ArchivistAgent:
         revoked_cards: list[str],
         superseded_seen: set[str],
         revoked_seen: set[str],
+        before_commit: Callable[[], None] | None = None,
     ) -> MemoryCard:
         existing_tags = self._caps.list_tags()
         event_note = self._caps.get_event_note(ev.event_id)
@@ -658,6 +671,8 @@ class ArchivistAgent:
             data, unseen_domain_candidates, allowed_candidate_ids, metrics,
         )
         with self._caps._engine.db.transaction(immediate=True):
+            if before_commit is not None:
+                before_commit()
             new_card = self._caps.archive_pool_event(
                 ev.event_id, domain=domain, tags=tags, state=state, hibernate=hibernate,
                 card_type=card_type, title=title, foresight_note=foresight_note,
@@ -686,6 +701,7 @@ class ArchivistAgent:
         revoked_cards: list[str],
         superseded_seen: set[str],
         revoked_seen: set[str],
+        before_commit: Callable[[], None] | None = None,
     ) -> str | None:
         backfill_id = int(item["backfill_id"])
         span = SourceSpan(
@@ -696,6 +712,8 @@ class ArchivistAgent:
         reason = str(item.get("reason", ""))
         turns = self._caps.read_span(span, pad=0)
         if not turns:
+            if before_commit is not None:
+                before_commit()
             self._caps.resolve_backfill(
                 backfill_id,
                 status="done",
@@ -726,6 +744,8 @@ class ArchivistAgent:
         data = res.data
 
         if data.get("skip") is True:
+            if before_commit is not None:
+                before_commit()
             self._caps.resolve_backfill(
                 backfill_id,
                 status="done",
@@ -785,6 +805,8 @@ class ArchivistAgent:
             data, unseen_domain_candidates, allowed_candidate_ids, metrics,
         )
         with self._caps._engine.db.transaction(immediate=True) as conn:
+            if before_commit is not None:
+                before_commit()
             if conn.execute(
                 "SELECT 1 FROM pending_backfills WHERE backfill_id = ? AND status = 'pending'", (backfill_id,),
             ).fetchone() is None:
@@ -801,6 +823,8 @@ class ArchivistAgent:
                 superseded_seen=superseded_seen, revoked_seen=revoked_seen,
             )
 
+            if before_commit is not None:
+                before_commit()
             self._caps.resolve_backfill(
                 backfill_id, status="done", increment_attempts=True, now_iso=ts,
             )

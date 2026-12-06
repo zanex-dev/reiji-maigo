@@ -875,6 +875,8 @@ class MutationApprovalGate:
         """Enforce L2 hard-reject, L1 human-approval queue, or L0 direct execution."""
         if not isinstance(cards, CardStore):
             raise TypeError("cards must be a CardStore instance")
+        if cards._db is not self._db:
+            raise ValueError("cards must use the approval gate's database connection")
         if not isinstance(actor, str) or not actor.strip():
             raise ValueError("actor must be a non-empty string")
         if not isinstance(target_card_id, str) or not target_card_id.strip():
@@ -1014,33 +1016,36 @@ class MutationApprovalGate:
         # L0: auto-execute and record in audit chain.
         result_card: MemoryCard | None = None
         revoked = False
-        if op_clean == "supersede":
-            assert replacement_card is not None
-            result_card = cards.supersede_card(
-                target_card_id,
-                replacement_card,
+        with self._db.transaction(immediate=True) as conn:
+            if op_clean == "supersede":
+                assert replacement_card is not None
+                result_card = cards.supersede_card(
+                    target_card_id,
+                    replacement_card,
+                    now_iso=ts,
+                )
+            else:
+                revoked = cards.revoke_card(target_card_id, now_iso=ts)
+
+            audit_entry = self._ledger._append_in_tx(
+                conn,
+                actor=actor_clean,
+                action=f"mutation_executed:{op_clean}",
+                target_id=target_card_id,
+                tier=MutationTier.L0_AUTO.value,
+                detail={
+                    "op_kind": op_clean,
+                    "origin_trust": trust_clean,
+                    "card_domain": target_card.domain,
+                    "card_type": target_card.card_type,
+                    "replacement_card_id": (
+                        replacement_card.card_id if replacement_card is not None else None
+                    ),
+                    "revoked": revoked,
+                },
                 now_iso=ts,
             )
-        else:
-            revoked = cards.revoke_card(target_card_id, now_iso=ts)
-
-        audit_entry = self._ledger.append(
-            actor_clean,
-            f"mutation_executed:{op_clean}",
-            target_id=target_card_id,
-            tier=MutationTier.L0_AUTO.value,
-            detail={
-                "op_kind": op_clean,
-                "origin_trust": trust_clean,
-                "card_domain": target_card.domain,
-                "card_type": target_card.card_type,
-                "replacement_card_id": (
-                    replacement_card.card_id if replacement_card is not None else None
-                ),
-                "revoked": revoked,
-            },
-            now_iso=ts,
-        )
+        self._ledger.sync_sidecar_anchor()
         return {
             "status": "executed",
             "allowed": True,

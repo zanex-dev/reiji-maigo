@@ -814,7 +814,7 @@ class EpochColdVault:
         pruned_turn_ids: list[int] = []
         skipped_turn_ids: list[int] = []
 
-        with engine.db.transaction() as hot_conn:
+        with engine.db.transaction(immediate=True) as hot_conn:
             protected_spans = self._collect_protected_spans(hot_conn)
             for rec in card_records:
                 cid = str(rec["card_id"])
@@ -857,32 +857,34 @@ class EpochColdVault:
                 hot_conn.execute("DELETE FROM raw_turns WHERE turn_id = ?", (tid,))
                 pruned_turn_ids.append(tid)
 
-        # Step 5: Refresh HMAC seal for every tombstoned card
-        for cid in tombstoned_card_ids:
-            engine.seal_card(cid, now_iso=sealed_at)
+            # Step 5: Refresh HMAC seal for every tombstoned card
+            for cid in tombstoned_card_ids:
+                engine.seal_card(cid, now_iso=sealed_at)
 
-        # Step 6: Append tamper-evident audit entry
-        audit_entry = engine.audit.append(
-            "epoch_vault",
-            "epoch_sealed",
-            target_id=epoch_id,
-            tier="L0",
-            detail={
-                "epoch_id": epoch_id,
-                "card_count": len(tombstoned_card_ids),
-                "turn_count": len(pruned_turn_ids),
-                "card_ids": tombstoned_card_ids,
-                "skipped_cards": len(skipped_card_ids),
-                "skipped_turns": len(skipped_turn_ids),
-                "skipped_card_ids": skipped_card_ids,
-                "skipped_turn_ids": skipped_turn_ids,
-                "root_sha256": root_sha,
-                "cards_sha256": cards_sha,
-                "turns_sha256": turns_sha,
-                "older_than_days": int(scan["older_than_days"]),
-            },
-            now_iso=sealed_at,
-        )
+            # Step 6: Append tamper-evident audit entry
+            audit_entry = engine.audit._append_in_tx(
+                hot_conn,
+                actor="epoch_vault",
+                action="epoch_sealed",
+                target_id=epoch_id,
+                tier="L0",
+                detail={
+                    "epoch_id": epoch_id,
+                    "card_count": len(tombstoned_card_ids),
+                    "turn_count": len(pruned_turn_ids),
+                    "card_ids": tombstoned_card_ids,
+                    "skipped_cards": len(skipped_card_ids),
+                    "skipped_turns": len(skipped_turn_ids),
+                    "skipped_card_ids": skipped_card_ids,
+                    "skipped_turn_ids": skipped_turn_ids,
+                    "root_sha256": root_sha,
+                    "cards_sha256": cards_sha,
+                    "turns_sha256": turns_sha,
+                    "older_than_days": int(scan["older_than_days"]),
+                },
+                now_iso=sealed_at,
+            )
+        engine.audit.sync_sidecar_anchor()
 
         return {
             "ok": True,
@@ -1110,19 +1112,21 @@ class EpochColdVault:
             if cur.rowcount != 1:
                 raise EpochVerificationError(f"Card {cid!r} changed during restore")
 
-        engine.seal_card(cid, now_iso=ts)
-        engine.audit.append(
-            "epoch_vault",
-            "epoch_card_restored",
-            target_id=cid,
-            tier="L0",
-            detail={
-                "card_id": cid,
-                "epoch_id": epoch_id,
-                "payload_sha256": restored_sha,
-            },
-            now_iso=ts,
-        )
+            engine.seal_card(cid, now_iso=ts)
+            engine.audit._append_in_tx(
+                hot_conn,
+                actor="epoch_vault",
+                action="epoch_card_restored",
+                target_id=cid,
+                tier="L0",
+                detail={
+                    "card_id": cid,
+                    "epoch_id": epoch_id,
+                    "payload_sha256": restored_sha,
+                },
+                now_iso=ts,
+            )
+        engine.audit.sync_sidecar_anchor()
 
         restored_card = engine.cards.get_card(cid)
         if restored_card is None:

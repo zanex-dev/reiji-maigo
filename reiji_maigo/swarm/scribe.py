@@ -423,7 +423,9 @@ class ScribeAgent:
     def watermark_key(self) -> str:
         return self._watermark_key
 
-    def digest_once(self, *, now_iso: str | None = None) -> ScribeDigestReport:
+    def digest_once(
+        self, *, now_iso: str | None = None, before_commit: Callable[[], None] | None = None,
+    ) -> ScribeDigestReport:
         """Digest up to ``batch_limit`` undigested turns in one Turn-1 shadow call.
 
         Zero model calls are made when there are no undigested turns.
@@ -464,6 +466,8 @@ class ScribeAgent:
             )
 
             with self._db.transaction(immediate=True):
+                if before_commit is not None:
+                    before_commit()
                 created_ids, updated_ids, skipped_banter, clamped_spans = (
                     self._apply_operations(
                         call_result.data,
