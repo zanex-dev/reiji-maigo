@@ -34,7 +34,7 @@
 - `reiji_maigo/bridges/`：零顶层耦合外部宿主桥接模块：
   - `mcp_stdio.py`：零依赖原生 stdio JSON-RPC 2.0 MCP 服务 `ReijiMcpServer`（支持 `auto`/`ndjson`/`lsp` 双帧、8 工具 + 3 只读资源、`--read-only` 门禁）。
   - `shinobu.py`：伴侣宿主桥接 `ReijiShinobuPlugin`（支持 `prefer_global_home`、dataclass/Event 自动解包与 `inject_trailing_memory` 尾部记忆注入；尾部工具含 `reiji_scout_deep` / `reiji_swarm_pulse` / `reiji_security_audit`；钩子联动 `before_turn`、`done` 按角色映射 `origin_trust` 喂速记蜂与 `episode_consolidated`/`episode_archived` 唤醒馆长蜂）。
-  - `star_panel.py`：零顶层 `tkinter` 耦合桌面星盘 UI 桥接 `StarPanelBridgePlugin`（鸭子类型挂载「🕰️ 零时迷子」页签、顶栏徽章、250s 雷达冷却刻度线及 `L1` 待审记忆批准/驳回闭环）。
+  - `star_panel.py`：零顶层 `tkinter` 耦合的桌面星盘桥接 `StarPanelBridgePlugin`，默认加载内置插件。挂载「🕰️ 零时迷子」页签、顶栏徽章与宿主状态钩子，250s 雷达心跳仅更新 KPI。支持混合检索与 `SourceSpan` 证据、撤销与 `L1` 审批、池归档或休眠、馆长整备及按需安全校验，提供 `reiji cards` 和 `reiji curate`。
 - `tests/`：微内核、存储与迁移、记忆池、记忆卡、三蜂单测、7 大内置插件、原生 MCP 桥接、桌面桥接、全链路联调与旗舰总门禁测试。
 
 ## 3. 核心契约与环境变量

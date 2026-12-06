@@ -12,19 +12,23 @@ server, and unit-test environments never incur a GUI import overhead.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import argparse
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 import json
 import logging
 from pathlib import Path
 from typing import Any
 
+from reiji_maigo.core.contracts import LOCKED_DOMAINS, validate_domain
 from reiji_maigo.engine import ReijiMemoryEngine
 from reiji_maigo.plugins.epoch_vault import (
     EpochColdVault,
     resolve_epoch_vault_dir,
 )
 from reiji_maigo.plugins.roi_ledger import RoiLedger
+from reiji_maigo.swarm.coordinator import SwarmCoordinator
 
 logger = logging.getLogger(__name__)
 
@@ -290,6 +294,27 @@ def _normalize_review_result(result: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def register_workbench_commands(
+    subparsers: Any, *, parents: Sequence[argparse.ArgumentParser] = (),
+) -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
+    """Expose the same workbench arguments in the desktop host and native CLI."""
+    cards = subparsers.add_parser("cards", parents=parents, help="List or search memory cards")
+    cards.add_argument("query", nargs="?", default="")
+    cards.add_argument("--domain", choices=LOCKED_DOMAINS)
+    cards.add_argument("--include-inactive", action="store_true")
+    cards.add_argument("--limit", type=int, default=50)
+    cards.set_defaults(reiji_action="cards")
+
+    curate = subparsers.add_parser("curate", parents=parents, help="Run memory curation")
+    curate.add_argument("--force", action=argparse.BooleanOptionalAction, default=True)
+    curate.set_defaults(reiji_action="curate")
+
+    if not parents:
+        for parser in (cards, curate):
+            parser.add_argument("--json", action="store_true", dest="as_json")
+    return cards, curate
+
+
 class StarPanelBridgePlugin:
     """Duck-typed desktop panel bridge for Reiji-Maigo temporal memory & L1 audit."""
 
@@ -302,7 +327,7 @@ class StarPanelBridgePlugin:
         home: Path | str | None = None,
         db_path: Path | str | None = None,
         engine: ReijiMemoryEngine | None = None,
-        load_plugins: bool = False,
+        load_plugins: bool = True,
     ) -> None:
         self._home = home
         self._db_path = db_path
@@ -310,7 +335,10 @@ class StarPanelBridgePlugin:
         self._engine: ReijiMemoryEngine | None = engine
         self._owns_engine: bool = engine is None
         self._last_radar_state: dict[str, Any] = {}
+        self._in_radar_tick = False
         self._ui_refresh_hooks: list[Callable[[], None]] = []
+        self._audit_signature: tuple[int, int] | None = None
+        self._audit_report: dict[str, Any] = {}
 
     def _get_engine(self) -> ReijiMemoryEngine:
         if self._engine is None:
@@ -331,6 +359,8 @@ class StarPanelBridgePlugin:
         if self._engine is not None and self._owns_engine:
             self._engine.close()
             self._engine = None
+            self._audit_signature = None
+            self._audit_report = {}
 
     def _trigger_ui_refresh(self) -> None:
         alive: list[Callable[[], None]] = []
@@ -361,7 +391,7 @@ class StarPanelBridgePlugin:
             status="pending",
             limit=100,
         )
-        audit_info = engine.audit.verify_chain()
+        audit_info = self._verify_audit_chain()
 
         return {
             "home": str(engine.home),
@@ -388,6 +418,123 @@ class StarPanelBridgePlugin:
                 "last_state": dict(self._last_radar_state),
             },
         }
+
+    def _verify_audit_chain(self, *, force: bool = False) -> dict[str, Any]:
+        engine = self._get_engine()
+        with engine.db.read_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE((SELECT MAX(seq) FROM audit_chain), 0),
+                       (SELECT COUNT(*) FROM audit_chain)
+                """
+            ).fetchone()
+            signature = (int(row[0]), int(row[1]))
+            if force or signature != self._audit_signature:
+                self._audit_report = engine.audit.verify_chain()
+                self._audit_signature = signature
+            return dict(self._audit_report)
+
+    def verify_security(self) -> dict[str, Any]:
+        """Recheck the full audit chain and card seals on demand."""
+        audit = self._verify_audit_chain(force=True)
+        seals = self._get_engine().verify_card_seals()
+        return {"ok": audit["ok"] and seals["ok"], "audit_chain": audit, "card_seals": seals}
+
+    def query_cards(
+        self,
+        query: str = "",
+        *,
+        domain: str | None = None,
+        include_inactive: bool = False,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Return ranked card payloads for a query, or the most recently updated cards."""
+        if domain is not None:
+            validate_domain(domain)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError("limit must be a non-negative int")
+        if limit == 0:
+            return []
+
+        engine = self._get_engine()
+        query = query.strip()
+        results: list[dict[str, Any]] = []
+        filters: list[str] = []
+        params: list[str | int] = []
+        if query:
+            for hit in engine.hybrid_recall(
+                query, domain=domain, top_k=limit, record_saving=False,
+            ):
+                # The built-in reranker wraps a card payload, while bare recall returns MemoryCard.
+                card = hit.get("card", hit) if isinstance(hit, Mapping) else hit.to_dict()
+                results.append(dict(card))
+            if not include_inactive or len(results) >= limit:
+                return results[:limit]
+            filters.append("lifecycle_status != 'active'")
+        elif not include_inactive:
+            filters.append("lifecycle_status = 'active'")
+        if domain is not None:
+            filters.append("domain = ?")
+            params.append(domain)
+
+        where = " WHERE " + " AND ".join(filters) if filters else ""
+        sql = "SELECT * FROM memory_cards" + where + " ORDER BY updated_at DESC, card_id ASC"
+        terms = query.casefold().split()
+        if not terms:
+            sql += " LIMIT ?"
+            params.append(limit)
+
+        with engine.db.read_connection() as conn:
+            for row in conn.execute(sql, params):
+                card = engine.cards._row_to_card(conn, row)
+                if terms:
+                    searchable = (
+                        f"{card.title} {card.foresight_note} {' '.join(card.tags)} "
+                        f"{json.dumps(card.state, ensure_ascii=False)}"
+                    ).casefold()
+                    if not all(term in searchable for term in terms):
+                        continue
+                results.append(card.to_dict())
+                if len(results) == limit:
+                    break
+        return results
+
+    def inspect_card(self, card_id: str, *, pad: int = 1) -> dict[str, Any]:
+        engine = self._get_engine()
+        card = engine.cards.get_card(card_id)
+        if card is None:
+            raise KeyError(f"Card not found: {card_id}")
+        return {"card": card.to_dict(), "evidence": engine.read_evidence(card_id, pad=pad)}
+
+    def revoke_card_safe(
+        self, card_id: str, *, reason: str = "revoked_from_star_panel",
+    ) -> dict[str, Any]:
+        engine = self._get_engine()
+        result = engine.approval_gate.guard_supersede_or_revoke(
+            engine.cards,
+            actor="star_panel",
+            op_kind="revoke",
+            target_card_id=card_id,
+            origin_trust="user_verified",
+            reason=reason,
+        )
+        self._trigger_ui_refresh()
+        return _normalize_review_result(result)
+
+    def archive_pool_item(
+        self, event_id: str, *, domain: str = "proj", hibernate: bool = False,
+    ) -> dict[str, Any]:
+        card = self._get_engine().archive_pool_event(
+            event_id, domain=domain, tags=(), state={}, hibernate=hibernate,
+        )
+        self._trigger_ui_refresh()
+        return card.to_dict()
+
+    def run_auto_curate(self, *, force: bool = True) -> dict[str, Any]:
+        with SwarmCoordinator(self._get_engine()) as coordinator:
+            result = coordinator.auto_curate(force=force)
+        self._trigger_ui_refresh()
+        return result
 
     def approve_l1(
         self,
@@ -490,6 +637,8 @@ class StarPanelBridgePlugin:
         p_reject.add_argument("--json", action="store_true", dest="as_json")
         p_reject.set_defaults(_reiji_plugin=self, reiji_action="l1-reject")
 
+        register_workbench_commands(nested)
+
     def handle_cli(self, cmd_or_args: Any, maybe_args: Any = None) -> int | None:
         """Handle parsed CLI args belonging to this plugin; return None if unclaimed."""
         if maybe_args is None:
@@ -504,7 +653,7 @@ class StarPanelBridgePlugin:
             return None
 
         resolved_action = str(action or "status")
-        as_json = bool(getattr(args, "as_json", False))
+        as_json = bool(getattr(args, "as_json", getattr(args, "json", False)))
 
         try:
             if resolved_action == "status":
@@ -522,6 +671,13 @@ class StarPanelBridgePlugin:
                     reason=str(getattr(args, "reason", "")),
                     reviewer=str(getattr(args, "reviewer", "panel_admin")),
                 )
+            elif resolved_action == "cards":
+                payload = self.query_cards(
+                    args.query, domain=args.domain, include_inactive=args.include_inactive,
+                    limit=args.limit,
+                )
+            elif resolved_action == "curate":
+                payload = self.run_auto_curate(force=args.force)
             else:
                 print(f"Unknown reiji action: {resolved_action}")
                 return 2
@@ -544,9 +700,11 @@ class StarPanelBridgePlugin:
         return 0
 
     def register_hooks(self, kernel: Any) -> None:
-        """Subscribe to thermal handoff and pool archival events when supported."""
+        """Bind ReijiKernel events and the host CLI status hook."""
         bind_fn: Callable[..., Any] | None = None
-        if callable(getattr(kernel, "register_hook", None)):
+        if callable(getattr(kernel, "register_hooks", None)) and hasattr(kernel, "hooks"):
+            bind_fn = kernel.register_hooks
+        elif callable(getattr(kernel, "register_hook", None)):
             bind_fn = kernel.register_hook
         else:
             hooks_obj = getattr(kernel, "hooks", None)
@@ -566,15 +724,14 @@ class StarPanelBridgePlugin:
             return
 
         def _on_thermal(payload: Any, **_kwargs: Any) -> None:
-            if isinstance(payload, Mapping):
-                self._last_radar_state = dict(payload)
-            self._trigger_ui_refresh()
+            self._on_radar_state_changed(payload)
 
         def _on_pool_changed(_payload: Any, **_kwargs: Any) -> None:
             self._trigger_ui_refresh()
 
         bind_fn("thermal.handoff_ready", _on_thermal)
         bind_fn("pool.archived", _on_pool_changed)
+        bind_fn("render_status_lines", self.render_status_lines)
 
     # ------------------------------------------------------------------
     # Duck-typed desktop UI host registration
@@ -595,6 +752,9 @@ class StarPanelBridgePlugin:
         state = self.collect_deck_state()
         return self._format_badge_from_state(state)
 
+    def render_status_lines(self, *_args: Any, **_kwargs: Any) -> list[str]:
+        return [self._header_badge_callback()["text"]]
+
     @staticmethod
     def _radar_markers_callback(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
         return [
@@ -609,14 +769,27 @@ class StarPanelBridgePlugin:
 
     def _on_radar_state_changed(self, state: Any) -> None:
         if isinstance(state, Mapping):
-            self._last_radar_state = dict(state)
+            snapshot = dict(state)
+        elif callable(getattr(state, "to_dict", None)):
+            snapshot = dict(state.to_dict())
+        elif is_dataclass(state) and not isinstance(state, type):
+            snapshot = asdict(state)
         else:
-            self._last_radar_state = {"raw": repr(state)}
-        self._trigger_ui_refresh()
+            snapshot = {"raw": repr(state)}
+        if "remaining_sec" in snapshot:
+            snapshot.setdefault("remaining_ttl_sec", snapshot["remaining_sec"])
+        self._last_radar_state = snapshot
+        was_in_radar_tick = self._in_radar_tick
+        self._in_radar_tick = True
+        try:
+            self._trigger_ui_refresh()
+        finally:
+            self._in_radar_tick = was_in_radar_tick
 
     def _build_tk_tab(self, parent: Any) -> Any:
         """Lazily import tkinter and construct the Black/Gold/Crimson memory deck."""
         import tkinter as tk  # noqa: PLC0415 — lazy UI import
+        from tkinter import ttk  # noqa: PLC0415 — lazy UI import
 
         root_frame = tk.Frame(parent, bg=THEME["bg_root"], padx=10, pady=10)
         root_frame.pack(fill="both", expand=True)
@@ -678,9 +851,14 @@ class StarPanelBridgePlugin:
         _make_kpi("纪元冷库", vault_var, THEME["accent_gold"])
         _make_kpi("250s 缓存余温", radar_var, THEME["accent_crimson"])
 
+        workspace = tk.Frame(root_frame, bg=THEME["bg_root"])
+        workspace.pack(fill="both", expand=True)
+        operations = tk.Frame(workspace, bg=THEME["bg_root"])
+        operations.pack(side="left", fill="both", expand=True, padx=(0, 8))
+
         # Active pool snapshot box
         pool_box = tk.Frame(
-            root_frame,
+            operations,
             bg=THEME["bg_card"],
             highlightbackground=THEME["border"],
             highlightthickness=1,
@@ -703,15 +881,24 @@ class StarPanelBridgePlugin:
             fg=THEME["fg_primary"],
             selectbackground=THEME["accent_gold"],
             selectforeground=THEME["bg_root"],
+            exportselection=False,
             borderwidth=0,
             highlightthickness=0,
             font=("Consolas", 9),
         )
         pool_listbox.pack(fill="x", pady=(4, 0))
+        pool_controls = tk.Frame(pool_box, bg=THEME["bg_card"])
+        pool_controls.pack(fill="x", pady=(4, 0))
+        ttk.Label(pool_controls, text="归档域").pack(side="left")
+        archive_domain = ttk.Combobox(
+            pool_controls, values=LOCKED_DOMAINS, state="readonly", width=10,
+        )
+        archive_domain.set("proj")
+        archive_domain.pack(side="left", padx=4)
 
         # L1 pending reviews audit panel
         l1_box = tk.Frame(
-            root_frame,
+            operations,
             bg=THEME["bg_card"],
             highlightbackground=THEME["accent_crimson"],
             highlightthickness=1,
@@ -738,6 +925,7 @@ class StarPanelBridgePlugin:
             fg=THEME["fg_primary"],
             selectbackground=THEME["accent_crimson"],
             selectforeground=THEME["fg_primary"],
+            exportselection=False,
             borderwidth=0,
             highlightthickness=0,
             font=("Consolas", 9),
@@ -765,20 +953,119 @@ class StarPanelBridgePlugin:
         )
         reason_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
 
-        pending_ids: list[str] = []
+        cards_box = tk.Frame(workspace, bg=THEME["bg_card"], padx=8, pady=6)
+        cards_box.pack(side="right", fill="both", expand=True)
+        search_controls = tk.Frame(cards_box, bg=THEME["bg_card"])
+        search_controls.pack(fill="x")
+        ttk.Label(search_controls, text="记忆卡检索").pack(side="left")
+        query_entry = ttk.Entry(search_controls, width=16)
+        query_entry.pack(side="left", fill="x", expand=True, padx=4)
+        search_domain = ttk.Combobox(
+            search_controls, values=("全部域", *LOCKED_DOMAINS), state="readonly", width=10,
+        )
+        search_domain.current(0)
+        search_domain.pack(side="left")
+        include_inactive = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            search_controls, text="含失效卡", variable=include_inactive,
+        ).pack(side="left", padx=4)
 
-        def _selected_review_id() -> str | None:
-            sel = l1_listbox.curselection()
-            if not sel:
-                return None
-            idx = int(sel[0])
-            if 0 <= idx < len(pending_ids):
-                return pending_ids[idx]
-            return None
+        card_listbox = tk.Listbox(
+            cards_box, height=5, bg=THEME["bg_panel"], fg=THEME["fg_primary"],
+            selectbackground=THEME["accent_gold"], selectforeground=THEME["bg_root"],
+            exportselection=False, borderwidth=0, highlightthickness=0,
+        )
+        card_listbox.pack(fill="both", expand=True, pady=(4, 0))
+        card_controls = tk.Frame(cards_box, bg=THEME["bg_card"])
+        card_controls.pack(fill="x", pady=4)
+
+        def _readonly_text(parent: Any, *, height: int) -> Any:
+            frame = tk.Frame(parent, bg=THEME["bg_panel"])
+            frame.pack(fill="x")
+            view = tk.Text(
+                frame, height=height, width=38, wrap="word", state="disabled",
+                bg=THEME["bg_panel"], fg=THEME["fg_primary"], relief="flat", padx=6, pady=4,
+            )
+            scrollbar = ttk.Scrollbar(frame, orient="vertical", command=view.yview)
+            scrollbar.pack(side="right", fill="y")
+            view.configure(yscrollcommand=scrollbar.set)
+            view.pack(side="left", fill="both", expand=True)
+            return view
+
+        evidence_text = _readonly_text(cards_box, height=6)
+        security_text = _readonly_text(root_frame, height=2)
+
+        def _set_text(view: Any, value: str) -> None:
+            view.configure(state="normal")
+            view.delete("1.0", tk.END)
+            view.insert("1.0", value)
+            view.configure(state="disabled")
+
+        pool_ids: list[str] = []
+        pending_ids: list[str] = []
+        card_ids: list[str] = []
+        applied_search: tuple[str, str | None, bool] = ("", None, False)
+        inspected_id: str | None = None
+        seal_status = ""
+
+        def _selected_id(listbox: Any, ids: list[str]) -> str | None:
+            selection = listbox.curselection()
+            return ids[selection[0]] if selection else None
+
+        def _update_list(listbox: Any, ids: list[str], rows: list[tuple[str, str]]) -> None:
+            selected = _selected_id(listbox, ids)
+            new_ids = [item_id for item_id, _ in rows]
+            labels = tuple(label for _, label in rows)
+            if new_ids == ids and labels == listbox.get(0, tk.END):
+                return
+            ids[:] = new_ids
+            listbox.delete(0, tk.END)
+            if labels:
+                listbox.insert(tk.END, *labels)
+            if selected in ids:
+                index = ids.index(selected)
+                listbox.selection_set(index)
+                listbox.see(index)
+
+        def _refresh_radar() -> None:
+            radar = self._last_radar_state
+            phase = radar.get("phase", "idle")
+            ttl = radar.get("remaining_ttl_sec", RADAR_TTL_SEC)
+            radar_var.set(f"Phase: {phase} | TTL: {ttl}s (cooldown 60s)")
+
+        def _clear_evidence(_event: Any = None) -> None:
+            nonlocal inspected_id
+            if inspected_id is not None and inspected_id != _selected_id(card_listbox, card_ids):
+                inspected_id = None
+                _set_text(evidence_text, "")
+
+        def _refresh_cards(search: tuple[str, str | None, bool]) -> None:
+            query, domain, inactive = search
+            cards = self.query_cards(query, domain=domain, include_inactive=inactive)
+            _update_list(card_listbox, card_ids, [
+                (card["card_id"], f"[{card['domain']} · {card['lifecycle_status']}] {card['title']}")
+                for card in cards
+            ])
+            _clear_evidence()
+
+        def _search_cards(_event: Any = None) -> None:
+            nonlocal applied_search
+            domain = None if search_domain.current() == 0 else search_domain.get()
+            search = (query_entry.get(), domain, include_inactive.get())
+            try:
+                _refresh_cards(search)
+            except Exception as exc:  # noqa: BLE001 — surface recoverable UI errors
+                status_var.set(f"检索失败：{exc}")
+                return
+            applied_search = search
+            status_var.set(f"显示 {len(card_ids)} 张记忆卡")
 
         def _refresh() -> None:
             if not root_frame.winfo_exists():
                 raise RuntimeError("tab widget destroyed")
+            _refresh_radar()
+            if self._in_radar_tick:
+                return
             state = self.collect_deck_state()
 
             pool = state["pool"]
@@ -802,33 +1089,111 @@ class StarPanelBridgePlugin:
                 f"Stubs: {state['cards'].get('cold_stubs', 0)}"
             )
 
-            radar_last = state["radar"].get("last_state", {})
-            phase = str(radar_last.get("phase", "idle"))
-            ttl = radar_last.get("remaining_ttl_sec", RADAR_TTL_SEC)
-            radar_var.set(f"Phase: {phase} | TTL: {ttl}s (cooldown 60s)")
-
-            pool_listbox.delete(0, tk.END)
-            for ev in pool.get("events", []):
-                pool_listbox.insert(
-                    tk.END,
-                    f"[{ev.get('status', '')}] {ev.get('event_id', '')} · {ev.get('title', '')}",
-                )
+            _update_list(pool_listbox, pool_ids, [
+                (ev["event_id"], f"[{ev['status']}] {ev['event_id']} · {ev['title']}")
+                for ev in pool["events"]
+            ])
 
             pending_items = state["l1_reviews"].get("pending", [])
-            pending_ids.clear()
-            l1_listbox.delete(0, tk.END)
             l1_title_var.set(f"L1 受保护记忆待审队列 ({len(pending_items)})")
-            for item in pending_items:
-                rid = str(item.get("review_id", ""))
-                pending_ids.append(rid)
-                l1_listbox.insert(
-                    tk.END,
-                    f"{rid} | {item.get('op_kind', '')} -> {item.get('target_card_id', '')} "
-                    f"by {item.get('actor', '')} ({item.get('reason', '')})",
+            _update_list(l1_listbox, pending_ids, [
+                (
+                    item["review_id"],
+                    f"{item['review_id']} | {item['op_kind']} → {item['target_card_id']} "
+                    f"by {item['actor']} ({item['reason']})",
                 )
+                for item in pending_items
+            ])
+            audit = state["audit"]
+            audit_status = "通过" if audit["ok"] else "异常"
+            _set_text(security_text, f"审计链{audit_status} · 已查 {audit['checked']} 条{seal_status}")
+            try:
+                _refresh_cards(applied_search)
+            except Exception as exc:  # noqa: BLE001
+                status_var.set(f"记忆卡列表刷新失败：{exc}")
+
+        def _inspect_selected(_event: Any = None) -> None:
+            nonlocal inspected_id
+            card_id = _selected_id(card_listbox, card_ids)
+            if not card_id:
+                status_var.set("请先选择一张记忆卡")
+                return
+            try:
+                report = self.inspect_card(card_id)
+            except Exception as exc:  # noqa: BLE001
+                status_var.set(f"读取证据失败：{exc}")
+                return
+            card = report["card"]
+            lines = [f"{card['title']} · {card_id}"]
+            for span in card["spans"]:
+                lines.append(f"{span['episode_id']} · #{span['turn_start']}–{span['turn_end']}")
+            if not report["evidence"]:
+                lines.append("当前账本无可读证据")
+            for turn in report["evidence"]:
+                lines.append(f"\n#{turn['turn_id']} · {turn['role']}\n{turn['content']}")
+            _set_text(evidence_text, "\n".join(lines))
+            inspected_id = card_id
+
+        def _revoke_selected() -> None:
+            card_id = _selected_id(card_listbox, card_ids)
+            if not card_id:
+                status_var.set("请先选择一张记忆卡")
+                return
+            try:
+                decision = self.revoke_card_safe(card_id)
+                if decision["status"] == "pending_approval":
+                    status_var.set(f"撤销请求已提交 L1 待审 · {decision['review_id']}")
+                elif decision.get("revoked"):
+                    status_var.set(f"已撤销 {card_id}")
+                else:
+                    status_var.set(f"未撤销 {card_id} · {decision['status']}")
+            except Exception as exc:  # noqa: BLE001
+                status_var.set(f"撤销失败：{exc}")
+
+        def _archive_selected(*, hibernate: bool = False) -> None:
+            event_id = _selected_id(pool_listbox, pool_ids)
+            if not event_id:
+                status_var.set("请先选择一条活跃事件")
+                return
+            action = "休眠" if hibernate else "归档"
+            try:
+                card = self.archive_pool_item(event_id, domain=archive_domain.get(), hibernate=hibernate)
+                status_var.set(f"已{action} · {card['card_id']}")
+            except Exception as exc:  # noqa: BLE001
+                status_var.set(f"{action}失败：{exc}")
+
+        def _curate() -> None:
+            try:
+                report = self.run_auto_curate()
+                if report.get("skipped") and report.get("reason") == "runner_unconfigured":
+                    status_var.set("馆长整备已跳过 · 当前未配置模型")
+                elif report.get("skipped"):
+                    status_var.set(f"馆长整备已跳过 · {report.get('reason', '')}")
+                else:
+                    status_var.set("馆长整备完成" if report.get("ok") else "馆长整备失败")
+            except Exception as exc:  # noqa: BLE001
+                status_var.set(f"馆长整备失败：{exc}")
+
+        def _verify() -> None:
+            nonlocal seal_status
+            try:
+                report = self.verify_security()
+                seals = report["card_seals"]
+                result = "通过" if seals["ok"] else "异常"
+                seal_status = f" · 上次封签校验{result}（{seals['checked']} 张）"
+                _refresh()
+                audit = report["audit_chain"]
+                if report["ok"]:
+                    status_var.set("安全校验通过")
+                elif not audit["ok"]:
+                    status_var.set(f"审计链异常 · {audit['reason']}")
+                else:
+                    status_var.set("记忆卡封签校验发现异常")
+            except Exception as exc:  # noqa: BLE001
+                status_var.set(f"安全校验失败：{exc}")
 
         def _approve_selected() -> dict[str, Any] | None:
-            rid = _selected_review_id()
+            rid = _selected_id(l1_listbox, pending_ids)
             if not rid:
                 status_var.set("请先选择一条待审 L1 记录")
                 return None
@@ -841,7 +1206,7 @@ class StarPanelBridgePlugin:
                 return None
 
         def _reject_selected() -> dict[str, Any] | None:
-            rid = _selected_review_id()
+            rid = _selected_id(l1_listbox, pending_ids)
             if not rid:
                 status_var.set("请先选择一条待审 L1 记录")
                 return None
@@ -854,6 +1219,19 @@ class StarPanelBridgePlugin:
             except Exception as exc:  # noqa: BLE001
                 status_var.set(f"驳回失败: {exc}")
                 return None
+
+        ttk.Button(search_controls, text="检索", command=_search_cards).pack(side="left")
+        query_entry.bind("<Return>", _search_cards)
+        card_listbox.bind("<<ListboxSelect>>", _clear_evidence)
+        card_listbox.bind("<Double-Button-1>", _inspect_selected)
+        ttk.Button(card_controls, text="查看证据", command=_inspect_selected).pack(side="left")
+        ttk.Button(card_controls, text="撤销卡片", command=_revoke_selected).pack(side="left", padx=4)
+        ttk.Button(pool_controls, text="归档", command=_archive_selected).pack(side="left")
+        ttk.Button(
+            pool_controls, text="休眠", command=lambda: _archive_selected(hibernate=True),
+        ).pack(side="left", padx=4)
+        ttk.Button(header, text="馆长整备", command=_curate).pack(side="right", padx=4)
+        ttk.Button(header, text="安全校验", command=_verify).pack(side="right")
 
         tk.Button(
             controls,
@@ -911,6 +1289,11 @@ class StarPanelBridgePlugin:
         root_frame._reiji_l1_listbox = l1_listbox  # type: ignore[attr-defined]
         root_frame._reiji_reason_entry = reason_entry  # type: ignore[attr-defined]
         root_frame._reiji_status_var = status_var  # type: ignore[attr-defined]
+        root_frame._reiji_radar_var = radar_var  # type: ignore[attr-defined]
+        root_frame._reiji_card_listbox = card_listbox  # type: ignore[attr-defined]
+        root_frame._reiji_inspect_selected = _inspect_selected  # type: ignore[attr-defined]
+        root_frame._reiji_evidence_text = evidence_text  # type: ignore[attr-defined]
+        root_frame._reiji_status_text = security_text  # type: ignore[attr-defined]
         return root_frame
 
     def register_ui(self, ui_host: Any) -> dict[str, bool]:
@@ -956,9 +1339,12 @@ def create_plugin(
     home: Path | str | None = None,
     db_path: Path | str | None = None,
     engine: ReijiMemoryEngine | None = None,
+    load_plugins: bool = True,
 ) -> StarPanelBridgePlugin:
     """Factory returning a configured :class:`StarPanelBridgePlugin` instance."""
-    return StarPanelBridgePlugin(home=home, db_path=db_path, engine=engine)
+    return StarPanelBridgePlugin(
+        home=home, db_path=db_path, engine=engine, load_plugins=load_plugins,
+    )
 
 
 __all__ = [

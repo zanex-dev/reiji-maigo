@@ -155,6 +155,53 @@ class TestAutoCurate(unittest.TestCase):
                     self.assertFalse(res4["skipped"])
                     self.assertEqual(batch_calls, 4)
 
+    def test_scribe_failure_persists_cooldown_across_coordinators(self) -> None:
+        with ReijiMemoryEngine(home=self.home, load_plugins=False) as engine:
+            turn_ids = _seed_turns(engine, 14)
+            with SwarmCoordinator(engine, runner=_dummy_runner) as coord:
+                with patch.object(coord, "run_scribe_now", side_effect=RuntimeError("runner unavailable")):
+                    with self.assertRaisesRegex(RuntimeError, "runner unavailable"):
+                        coord.auto_curate(scribe_cooldown_sec=300, now_iso="2026-11-28T10:00:00Z")
+                self.assertFalse((self.home / _CURATE_LOCK_FILENAME).exists())
+                state = json.loads((self.home / _CURATE_STATE_FILENAME).read_text(encoding="utf-8"))
+                self.assertGreater(state["last_scribe_epoch"], 0)
+                self.assertEqual(engine.db.get_watermark(DEFAULT_WATERMARK_KEY), 0)
+
+            with SwarmCoordinator(engine, runner=_dummy_runner) as coord:
+                with patch.object(coord, "run_scribe_now") as mock_scribe:
+                    for timestamp in ("2026-11-28T10:01:00Z", "2026-11-28T10:02:00Z"):
+                        result = coord.auto_curate(scribe_cooldown_sec=300, now_iso=timestamp)
+                        self.assertTrue(result["skipped"])
+                        self.assertEqual(result["reason"], "cooldown")
+                    mock_scribe.assert_not_called()
+
+                with patch.object(coord, "run_scribe_now", side_effect=RuntimeError("still unavailable")) as mock_scribe:
+                    with self.assertRaisesRegex(RuntimeError, "still unavailable"):
+                        coord.auto_curate(force=True, scribe_cooldown_sec=300, now_iso="2026-11-28T10:02:30Z")
+                    mock_scribe.assert_called_once()
+
+                with patch.object(coord, "run_scribe_now") as mock_scribe:
+                    result = coord.auto_curate(scribe_cooldown_sec=300, now_iso="2026-11-28T10:05:00Z")
+                    self.assertEqual(result["reason"], "cooldown")
+                    mock_scribe.assert_not_called()
+
+                def recovered_scribe(*, now_iso: str | None = None) -> ScribeDigestReport:
+                    engine.db.set_watermark(DEFAULT_WATERMARK_KEY, turn_ids[-1])
+                    return ScribeDigestReport(
+                        turns_digested=14,
+                        watermark_after=turn_ids[-1],
+                        created_ids=(),
+                        updated_ids=(),
+                        skipped_banter=0,
+                        elapsed_ms=1,
+                    )
+
+                with patch.object(coord, "run_scribe_now", side_effect=recovered_scribe) as mock_scribe:
+                    result = coord.auto_curate(scribe_cooldown_sec=300, now_iso="2026-11-28T10:07:30Z")
+                    self.assertFalse(result["skipped"])
+                    self.assertEqual(result["turns_digested"], 14)
+                    mock_scribe.assert_called_once()
+
     def test_lock_prevents_reentry_and_recovers_stale_lock(self) -> None:
         with ReijiMemoryEngine(home=self.home, load_plugins=False) as engine:
             _seed_turns(engine, 14)

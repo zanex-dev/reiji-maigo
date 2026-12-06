@@ -574,7 +574,13 @@ class SwarmCoordinator:
 
             if should_run_scribe:
                 for _ in range(max_batches):
-                    report = self.run_scribe_now(now_iso=now_iso)
+                    try:
+                        report = self.run_scribe_now(now_iso=now_iso)
+                    except Exception:
+                        state["last_scribe_epoch"] = round(now_epoch, 3)
+                        state["last_scribe_iso"] = effective_now_iso
+                        _save_curate_state(state_path, state)
+                        raise
                     batches_run += 1
                     turns_digested += int(report.turns_digested)
                     created_ids.extend(report.created_ids)

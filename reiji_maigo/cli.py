@@ -11,6 +11,7 @@ import threading
 from typing import Any
 from urllib.parse import urlparse
 
+from reiji_maigo.bridges.star_panel import StarPanelBridgePlugin, register_workbench_commands
 from reiji_maigo.core.contracts import LOCKED_DOMAINS
 from reiji_maigo.engine import ReijiMemoryEngine
 from reiji_maigo.security import (
@@ -38,6 +39,11 @@ def _parse_tags(raw_tags: Sequence[str] | None) -> list[str]:
 
 def _emit_json(payload: Any) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _cmd_workbench(engine: ReijiMemoryEngine, args: argparse.Namespace) -> int:
+    result = StarPanelBridgePlugin(engine=engine).handle_cli(args)
+    return 0 if result is None else result
 
 
 def _cmd_status(engine: ReijiMemoryEngine, args: argparse.Namespace) -> int:
@@ -1070,8 +1076,14 @@ def build_parser(
     )
     p_mcp.set_defaults(_handler=_cmd_mcp)
 
+    for command in register_workbench_commands(subparsers, parents=[shared]):
+        command.set_defaults(_handler=_cmd_workbench)
+
     for cmd_name, spec in sorted((plugin_commands or {}).items()):
-        if cmd_name in {"status", "pool", "recall", "turn", "swarm", "audit", "vault", "serve", "mcp"}:
+        if cmd_name in {
+            "status", "pool", "recall", "turn", "swarm", "audit", "vault", "serve", "mcp",
+            "cards", "curate",
+        }:
             continue
         p_ext = subparsers.add_parser(
             cmd_name,

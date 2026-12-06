@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
+from dataclasses import dataclass
 import io
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from reiji_maigo.bridges.star_panel import (
     PLUGIN_DESCRIPTION,
@@ -21,6 +23,7 @@ from reiji_maigo.bridges.star_panel import (
     TAB_TITLE,
     create_plugin,
 )
+from reiji_maigo.cli import main as reiji_main
 from reiji_maigo.core.contracts import MemoryCard, SourceSpan
 from reiji_maigo.core.kernel import ReijiKernel
 from reiji_maigo.engine import ReijiMemoryEngine
@@ -206,6 +209,134 @@ class TestBuiltinPluginRegistry(unittest.TestCase):
 
 
 class TestStarPanelBridgePlugin(unittest.TestCase):
+    def test_default_plugins_and_explicit_opt_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            "os.environ",
+            {"REIJI_MAIGO_DISABLE_PLUGINS": "0", "REIJI_MAIGO_DISABLED_PLUGINS": ""},
+        ):
+            for factory in (StarPanelBridgePlugin, create_plugin):
+                for options in ({}, {"load_plugins": False}):
+                    with self.subTest(factory=factory, options=options):
+                        plugin = factory(home=tmp, **options)
+                        try:
+                            provider = plugin.engine.kernel.get_provider("reranker", "memo_rrf")
+                            self.assertEqual(provider is not None, not options)
+                        finally:
+                            plugin.close()
+
+    def test_radar_payloads_and_host_status_hook(self) -> None:
+        @dataclass(frozen=True, slots=True)
+        class RadarState:
+            phase: str = "warm"
+            remaining_sec: float = 87.5
+
+        class RadarSnapshot:
+            def to_dict(self):
+                return {"phase": "cold", "remaining_ttl_sec": 0}
+
+        with tempfile.TemporaryDirectory() as tmp, closing(create_plugin(home=tmp)) as plugin:
+            bus = ReijiKernel(home=tmp).hooks
+            plugin.register_hooks(bus)
+            ticks = []
+            plugin._ui_refresh_hooks.append(lambda: ticks.append(plugin._in_radar_tick))
+            bus.emit("thermal.handoff_ready", RadarState())
+            state = plugin.collect_deck_state()
+            self.assertEqual(
+                state["radar"]["last_state"],
+                {"phase": "warm", "remaining_sec": 87.5, "remaining_ttl_sec": 87.5},
+            )
+            plugin._on_radar_state_changed(RadarSnapshot())
+            self.assertEqual(ticks, [True, True])
+            self.assertFalse(plugin._in_radar_tick)
+            result = bus.emit("render_status_lines", object())
+            self.assertTrue(result.ok)
+            self.assertIn("ROI", result.results[0][0])
+
+    def test_audit_cache_tracks_chain_and_explicit_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = create_plugin(home=tmp)
+            try:
+                with patch.object(plugin.engine.audit, "verify_chain", wraps=plugin.engine.audit.verify_chain) as verify:
+                    plugin.collect_deck_state()
+                    plugin.collect_deck_state()
+                    self.assertEqual(verify.call_count, 1)
+                    plugin.engine.audit.append("test", "panel_test")
+                    self.assertEqual(plugin.collect_deck_state()["audit"]["checked"], 1)
+                    self.assertEqual(verify.call_count, 2)
+                    with plugin.engine.db.transaction() as conn:
+                        conn.execute("UPDATE audit_chain SET actor = 'edited' WHERE seq = 1")
+                    report = plugin.verify_security()
+                    self.assertFalse(report["ok"])
+                    self.assertFalse(plugin.collect_deck_state()["audit"]["ok"])
+                    self.assertEqual(verify.call_count, 3)
+            finally:
+                plugin.close()
+
+    def test_card_query_evidence_revoke_and_pool_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = create_plugin(home=tmp)
+            try:
+                engine = plugin.engine
+                before = engine.append_turn("episode", "user", "Before")
+                turn_id = engine.append_turn("episode", "assistant", "Migration record")
+                engine.append_turn("unrelated", "user", "Outside episode")
+                span = SourceSpan(episode_id="episode", turn_start=turn_id, turn_end=turn_id)
+                event = engine.pool.create_event("Migration", "Local archive", span)
+                card = plugin.archive_pool_item(event.event_id, domain="infra", hibernate=True)
+                self.assertEqual(engine.pool.get_event(event.event_id).status, "hibernated")
+                self.assertEqual(card["spans"], [span.to_dict()])
+                self.assertEqual(plugin.query_cards(domain="infra", limit=1), [card])
+                self.assertEqual(plugin.query_cards("Migration", domain="infra"), [card])
+                self.assertEqual(plugin.query_cards("Migration", domain="life"), [])
+                evidence = plugin.inspect_card(card["card_id"])
+                self.assertEqual(evidence["card"], card)
+                self.assertEqual([turn["turn_id"] for turn in evidence["evidence"]], [before, turn_id])
+                self.assertEqual(len(plugin.inspect_card(card["card_id"], pad=0)["evidence"]), 1)
+                with self.assertRaises(KeyError):
+                    plugin.inspect_card("missing")
+
+                revoked = plugin.revoke_card_safe(card["card_id"])
+                self.assertTrue(revoked["revoked"])
+                self.assertEqual(plugin.query_cards(), [])
+                self.assertEqual(plugin.query_cards(include_inactive=True)[0]["lifecycle_status"], "revoked")
+                self.assertEqual(len(plugin.query_cards("migration", include_inactive=True)), 1)
+                self.assertEqual(plugin.query_cards("unmatched", include_inactive=True), [])
+                self.assertEqual(plugin.query_cards(limit=0), [])
+
+                protected, _ = _seed_pending_l1_review(engine)
+                decision = plugin.revoke_card_safe(protected.card_id)
+                self.assertEqual(decision["status"], "pending_approval")
+                self.assertEqual(engine.cards.get_card(protected.card_id).lifecycle_status, "active")
+                review = engine.approval_gate.get_review(decision["review_id"])
+                self.assertEqual(review["origin_trust"], "user_verified")
+            finally:
+                plugin.close()
+
+    def test_curate_and_card_commands_in_host_and_native_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, closing(create_plugin(home=tmp)) as plugin:
+            parser = argparse.ArgumentParser()
+            plugin.register_cli(parser.add_subparsers(dest="command"))
+            report = {"ok": True, "skipped": True, "reason": "test"}
+            with patch("reiji_maigo.swarm.coordinator.SwarmCoordinator.auto_curate", return_value=report) as curate:
+                self.assertEqual(plugin.run_auto_curate(), report)
+                curate.assert_called_once_with(force=True)
+                with redirect_stdout(io.StringIO()) as stdout:
+                    args = parser.parse_args(["reiji", "curate", "--no-force", "--json"])
+                    self.assertEqual(plugin.handle_cli("reiji", args), 0)
+                self.assertEqual(json.loads(stdout.getvalue()), report)
+                curate.assert_called_with(force=False)
+                with redirect_stdout(io.StringIO()) as stdout:
+                    self.assertEqual(reiji_main(["--home", tmp, "curate", "--json"]), 0)
+                self.assertEqual(json.loads(stdout.getvalue()), report)
+                curate.assert_called_with(force=True)
+            with redirect_stdout(io.StringIO()) as stdout:
+                args = parser.parse_args(["reiji", "cards", "--json"])
+                self.assertEqual(plugin.handle_cli(args), 0)
+            self.assertEqual(json.loads(stdout.getvalue()), [])
+            with redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(reiji_main(["--home", tmp, "cards", "--json"]), 0)
+            self.assertEqual(json.loads(stdout.getvalue()), [])
+
     def test_zero_top_level_tkinter_import(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         code = (
@@ -440,6 +571,7 @@ class TestStarPanelBridgePlugin(unittest.TestCase):
         script = (
             "import sys, tempfile\n"
             "from pathlib import Path\n"
+            "from unittest.mock import patch\n"
             "try:\n"
             "    import tkinter as tk\n"
             "except Exception as exc:\n"
@@ -467,6 +599,27 @@ class TestStarPanelBridgePlugin(unittest.TestCase):
             "        l1_listbox = frame._reiji_l1_listbox\n"
             "        assert l1_listbox.size() == 2, f'expected 2, got {l1_listbox.size()}'\n"
             "        l1_listbox.selection_set(0)\n"
+            "        with patch.object(plugin.engine.db, 'read_connection', side_effect=AssertionError('radar queried SQLite')) as read:\n"
+            "            host.radar_state_callbacks[0]({'phase': 'warm', 'remaining_sec': 42})\n"
+            "            read.assert_not_called()\n"
+            "        assert l1_listbox.curselection() == (0,)\n"
+            "        assert '42' in frame._reiji_radar_var.get()\n"
+            "        l1_listbox.selection_clear(0)\n"
+            "        l1_listbox.selection_set(1)\n"
+            "        selected = l1_listbox.get(1)\n"
+            "        first = plugin.engine.approval_gate.list_reviews(status='pending')[0]\n"
+            "        plugin.reject_l1(first['review_id'], reason='refresh ordering test')\n"
+            "        assert l1_listbox.curselection() == (0,)\n"
+            "        assert l1_listbox.get(0) == selected\n"
+            "        _seed_pending_l1_review(plugin.engine, title='Tk New Policy', op_kind='revoke')\n"
+            "        frame._reiji_refresh()\n"
+            "        assert l1_listbox.size() == 2\n"
+            "        assert l1_listbox.curselection() == (0,)\n"
+            "        assert frame._reiji_status_text.cget('state') == 'disabled'\n"
+            "        assert frame._reiji_evidence_text.cget('state') == 'disabled'\n"
+            "        frame._reiji_card_listbox.selection_set(0)\n"
+            "        frame._reiji_inspect_selected()\n"
+            "        assert 'ep_panel' in frame._reiji_evidence_text.get('1.0', 'end')\n"
             "        res_approve = frame._reiji_approve_selected()\n"
             "        assert res_approve is not None and res_approve['status'] == 'approved'\n"
             "        assert l1_listbox.size() == 1\n"
