@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import threading
 from typing import Any
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 from reiji_maigo.core.contracts import SourceSpan
 from reiji_maigo.storage.migrations import apply_schema_migrations
@@ -160,24 +161,47 @@ def _row_to_turn_dict(row: sqlite3.Row) -> dict[str, Any]:
 class ReijiDatabase:
     """Thread-safe SQLite WAL database for Reiji-Maigo memory storage and Bigram FTS5."""
 
-    def __init__(self, db_path: Path | str = ":memory:") -> None:
+    def __init__(self, db_path: Path | str = ":memory:", *, read_only: bool = False) -> None:
         self._db_path = str(db_path)
+        self._read_only = bool(read_only)
         self._lock = threading.RLock()
-        self._tx_depth = 0
+        self._tx_depth = self._read_depth = 0
         self._closed = False
+        self._ro_immutable = False
+        self._ro_file_path: Path | None = None
 
-        is_memory = self._db_path == ":memory:" or self._db_path.startswith("file:")
-        if not is_memory:
+        connect_path = self._db_path
+        if self._read_only:
+            uri = urlsplit(self._db_path) if self._db_path.startswith("file:") else None
+            options = parse_qsl(uri.query, keep_blank_values=True) if uri else []
+            is_memory = self._db_path == ":memory:" or uri is not None and (
+                unquote(uri.path) == ":memory:" or ("mode", "memory") in options)
+            options = [(k, v) for k, v in options if k not in ("mode", "immutable")]
+            if uri and (is_memory or options):
+                connect_path = self._db_path.split("?", 1)[0].split("#", 1)[0] + "?" + urlencode(
+                    options + [("mode", "memory" if is_memory else "ro")])
+            elif not is_memory:
+                path = (Path.from_uri(uri._replace(query="", fragment="").geturl())
+                        if uri and uri.path.startswith("/") else Path(unquote(uri.path) if uri else self._db_path))
+                self._ro_file_path = path.resolve() if path.is_file() else None
+                connect_path = f"{self._ro_file_path.as_uri()}?mode=ro" if self._ro_file_path else ":memory:"
+                self._ro_immutable = self._ro_file_path is not None and not any(Path(f"{path}{s}").exists() for s in ("-wal", "-shm"))
+                if self._ro_immutable:
+                    connect_path += "&immutable=1"
+        elif self._db_path != ":memory:" and not self._db_path.startswith("file:"):
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
 
         self._conn = sqlite3.connect(
-            self._db_path,
+            connect_path,
             timeout=5.0,
             check_same_thread=False,
-            uri=self._db_path.startswith("file:"),
+            uri=connect_path.startswith("file:"),
         )
         try:
             self._conn.row_factory = sqlite3.Row
+            if self._read_only and connect_path == ":memory:":
+                self._conn.executescript(_SCHEMA_SQL)
+                self._conn.commit()
             self._configure_and_init()
         except BaseException:
             try:
@@ -190,6 +214,9 @@ class ReijiDatabase:
         with self._lock:
             self._conn.execute("PRAGMA foreign_keys = ON;")
             self._conn.execute("PRAGMA busy_timeout = 5000;")
+            if self._read_only:
+                self._conn.execute("PRAGMA query_only = ON;")
+                return
             self._conn.execute("PRAGMA journal_mode = WAL;")
             self._conn.execute("PRAGMA synchronous = NORMAL;")
             self._conn.executescript(_SCHEMA_SQL)
@@ -247,7 +274,19 @@ class ReijiDatabase:
     def read_connection(self) -> Iterator[sqlite3.Connection]:
         """Acquire the database RLock for consistent read operations."""
         with self._lock:
-            yield self._conn
+            if not self._closed and self._read_only and self._ro_immutable and self._tx_depth == 0 and self._read_depth == 0:
+                self._conn.close()
+                immutable = not any(Path(f"{self._ro_file_path}{s}").exists() for s in ("-wal", "-shm"))
+                uri = f"{self._ro_file_path.as_uri()}?mode=ro" + ("&immutable=1" if immutable else "")
+                self._conn = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
+                self._conn.row_factory = sqlite3.Row
+                self._configure_and_init()
+                self._ro_immutable = immutable
+            self._read_depth += 1
+            try:
+                yield self._conn
+            finally:
+                self._read_depth -= 1
 
     def append_turn(
         self,

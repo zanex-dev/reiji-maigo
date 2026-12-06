@@ -314,7 +314,7 @@ def ensure_security_tables(db: ReijiDatabase) -> None:
 class AuditChainLedger:
     """Hash-chained SQLite audit ledger detecting row tampering and deletions."""
 
-    def __init__(self, db: ReijiDatabase, *, signing_key: bytes | None = None) -> None:
+    def __init__(self, db: ReijiDatabase, *, signing_key: bytes | None = None, read_only: bool = False) -> None:
         if not isinstance(db, ReijiDatabase):
             raise TypeError("db must be a ReijiDatabase instance")
         if signing_key is not None:
@@ -332,9 +332,10 @@ class AuditChainLedger:
                 ).fetchone()
                 is not None
             )
-        ensure_security_tables(db)
-        if not anchor_table_existed:
-            self._migrate_legacy_anchor()
+        if not read_only:
+            ensure_security_tables(db)
+            if not anchor_table_existed:
+                self._migrate_legacy_anchor()
 
     def _migrate_legacy_anchor(self) -> None:
         """One-time anchor bootstrap for legacy databases created without audit_chain_anchor."""
@@ -619,6 +620,7 @@ class AuditChainLedger:
     def verify_chain(self) -> dict[str, Any]:
         """Verify continuity and cryptographic integrity across all ``audit_chain`` rows."""
         with self._db.read_connection() as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             rows = conn.execute(
                 """
                 SELECT seq, ts, actor, action, target_id, tier,
@@ -626,10 +628,10 @@ class AuditChainLedger:
                 FROM audit_chain
                 ORDER BY seq ASC
                 """
-            ).fetchall()
+            ).fetchall() if "audit_chain" in tables else []
             anchor_row = conn.execute(
                 "SELECT head_seq, head_hash, mac FROM audit_chain_anchor WHERE id = 1"
-            ).fetchone()
+            ).fetchone() if "audit_chain_anchor" in tables else None
             db_file = _resolve_db_file_path(conn)
 
         sidecar_path = (
@@ -786,6 +788,8 @@ class AuditChainLedger:
     def list_entries(self, *, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
         """List audit entries ordered by ``seq`` ascending."""
         with self._db.read_connection() as conn:
+            if "audit_chain" not in {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
+                return []
             rows = conn.execute(
                 """
                 SELECT seq, ts, actor, action, target_id, tier,
@@ -831,15 +835,17 @@ class MutationApprovalGate:
         ledger: AuditChainLedger | None = None,
         signing_key: bytes | None = None,
         admin_actors: Iterable[str] = ("human_admin", "panel_admin", "cli_admin"),
+        read_only: bool = False,
     ) -> None:
         if not isinstance(db, ReijiDatabase):
             raise TypeError("db must be a ReijiDatabase instance")
         self._db = db
-        ensure_security_tables(db)
+        if not read_only:
+            ensure_security_tables(db)
         self._ledger = (
             ledger
             if ledger is not None
-            else AuditChainLedger(db, signing_key=signing_key)
+            else AuditChainLedger(db, signing_key=signing_key, read_only=read_only)
         )
         self._admin_actors: frozenset[str] = frozenset(
             str(a).strip() for a in admin_actors if isinstance(a, str) and a.strip()
@@ -1248,6 +1254,8 @@ class MutationApprovalGate:
         if not isinstance(review_id, str) or not review_id.strip():
             raise ValueError("review_id must be a non-empty string")
         with self._db.read_connection() as conn:
+            if "mutation_reviews" not in {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
+                return None
             row = conn.execute(
                 "SELECT * FROM mutation_reviews WHERE review_id = ?",
                 (review_id,),
@@ -1264,6 +1272,8 @@ class MutationApprovalGate:
     ) -> list[dict[str, Any]]:
         """List review records optionally filtered by status."""
         with self._db.read_connection() as conn:
+            if "mutation_reviews" not in {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
+                return []
             if status is None:
                 rows = conn.execute(
                     """

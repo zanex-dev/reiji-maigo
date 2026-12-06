@@ -149,7 +149,9 @@ class ReijiMemoryEngine:
         env: Mapping[str, str] | None = None,
         vault_path: Path | str | None = None,
         signing_key: bytes | None = None,
+        read_only: bool = False,
     ) -> None:
+        self.read_only: bool = bool(read_only)
         self.kernel: ReijiKernel = (
             kernel
             if kernel is not None
@@ -164,7 +166,7 @@ class ReijiMemoryEngine:
         resolved_db_path: Path | str = (
             self.home / DEFAULT_DB_FILENAME if db_path is None else db_path
         )
-        self.db: ReijiDatabase = ReijiDatabase(resolved_db_path)
+        self.db: ReijiDatabase = ReijiDatabase(resolved_db_path, read_only=self.read_only)
 
         try:
             # Resolve SecretVault without ever leaking writes to the user's real home in :memory: tests.
@@ -190,18 +192,28 @@ class ReijiMemoryEngine:
                 if not isinstance(signing_key, (bytes, bytearray)) or not signing_key:
                     raise ValueError("signing_key must be non-empty bytes or None")
                 self._signing_key: bytes = bytes(signing_key)
+            elif self.read_only:
+                data = (self.vault.load(strict=True) if not isinstance(self.vault, _EphemeralSecretVault)
+                        and self.vault.vault_path.is_file() else {})
+                key_hex = data.get("signing_key_hex")
+                self._signing_key = (bytes.fromhex(key_hex) if isinstance(key_hex, str) and len(key_hex) == 64
+                                     and all(c in "0123456789abcdefABCDEF" for c in key_hex)
+                                     else secrets.token_bytes(32))
             else:
                 self._signing_key = self.vault.get_or_create_signing_key()
 
-            ensure_security_tables(self.db)
+            if not self.read_only:
+                ensure_security_tables(self.db)
             self.audit: AuditChainLedger = AuditChainLedger(
                 self.db,
                 signing_key=self._signing_key,
+                read_only=self.read_only,
             )
             self.approval_gate: MutationApprovalGate = MutationApprovalGate(
                 self.db,
                 ledger=self.audit,
                 signing_key=self._signing_key,
+                read_only=self.read_only,
             )
 
             self.pool: ActivePool = ActivePool(
@@ -578,6 +590,9 @@ class ReijiMemoryEngine:
     ) -> dict[str, Any]:
         """Verify HMAC-SHA256 seals for all (or selected) cards against ``card_seals``."""
         with self.db.read_connection() as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "memory_cards" not in tables:
+                return {"ok": True, "checked": 0, "sealed": 0, "tampered": [], "unsealed": [], "orphan_seals": []}
             if card_ids is None:
                 card_rows = conn.execute(
                     "SELECT card_id FROM memory_cards ORDER BY card_id ASC"
@@ -588,7 +603,7 @@ class ReijiMemoryEngine:
 
             seal_rows = conn.execute(
                 "SELECT card_id, seal_hmac, algo FROM card_seals"
-            ).fetchall()
+            ).fetchall() if "card_seals" in tables else []
 
         seals_map: dict[str, tuple[str, str]] = {
             str(row["card_id"]): (str(row["seal_hmac"]), str(row["algo"]))
@@ -600,6 +615,9 @@ class ReijiMemoryEngine:
         sealed_count = 0
 
         for cid in target_ids:
+            if "card_seals" not in tables:
+                unsealed.append(cid)
+                continue
             card = self.cards.get_card(cid)
             if card is None:
                 tampered.append({"card_id": cid, "reason": "card_missing"})
@@ -851,8 +869,35 @@ class ReijiMemoryEngine:
             top_k=top_k,
             as_of=as_of,
         )
-        if results and record_saving:
+        if results and record_saving and not self.read_only:
             self._emit_recall_saving(results, source="recall_cards")
+        return results
+
+    def _filter_hybrid_results(self, results: Any, *, as_of: datetime | str | None = None) -> Any:
+        effective_as_of = (datetime.now(UTC) if as_of is None else
+                           _parse_iso_utc(as_of.isoformat() if isinstance(as_of, datetime) else as_of))
+        if isinstance(results, str):
+            try:
+                parsed = json.loads(results)
+            except json.JSONDecodeError:
+                return results
+            if isinstance(parsed, (Mapping, list)):
+                return json.dumps(self._filter_hybrid_results(parsed, as_of=effective_as_of), ensure_ascii=False)
+            return results
+        if isinstance(results, (list, tuple)):
+            return type(results)(filtered for item in results
+                if (isinstance(item, MemoryCard) or isinstance(item, Mapping) and ("card_id" in item or item.get("card") is not None))
+                and (filtered := self._filter_hybrid_results(item, as_of=effective_as_of)) is not None)
+        if isinstance(results, MemoryCard) or isinstance(results, Mapping) and ("card_id" in results or results.get("card") is not None):
+            card = results["card"] if isinstance(results, Mapping) and results.get("card") is not None else results
+            cid = card.get("card_id") if isinstance(card, Mapping) else getattr(card, "card_id", None)
+            fresh = self.cards.get_card(cid) if isinstance(cid, str) and cid.strip() else None
+            if (not isinstance(fresh, MemoryCard) or fresh.lifecycle_status != "active"
+                    or not _is_effective_at(fresh.valid_from, fresh.valid_to, effective_as_of)):
+                return None
+        if isinstance(results, Mapping):
+            return {k: self._filter_hybrid_results(v, as_of=effective_as_of)
+                    if k in ("cards", "results", "items") and isinstance(v, (list, tuple)) else v for k, v in results.items()}
         return results
 
     def hybrid_recall(
@@ -897,22 +942,8 @@ class ReijiMemoryEngine:
                     top_k=top_k,
                     now_iso=effective_as_of.isoformat(),
                 )
-                key = next((k for k in ("cards", "results", "items")
-                            if isinstance(results, Mapping) and isinstance(results.get(k), (list, tuple))), None)
-                items = results[key] if key else results
-                valid_results = []
-                for item in items if isinstance(items, (list, tuple)) else (items,):
-                    card = item["card"] if isinstance(item, Mapping) and item.get("card") is not None else item
-                    if isinstance(card, Mapping) and isinstance(cid := card.get("card_id"), str) and cid.strip():
-                        card = self.cards.get_card(cid)
-                    if (isinstance(card, MemoryCard) and card.lifecycle_status == "active"
-                            and _is_effective_at(card.valid_from, card.valid_to, effective_as_of)):
-                        valid_results.append(item)
-                if (key or isinstance(results, (list, tuple, MemoryCard))
-                        or isinstance(results, Mapping) and ("card_id" in results or "card" in results)):
-                    filtered = type(items)(valid_results) if isinstance(items, (list, tuple)) else next(iter(valid_results), None)
-                    results = {**results, key: filtered} if key else filtered
-                if results and record_saving:
+                results = self._filter_hybrid_results(results, as_of=effective_as_of)
+                if results and record_saving and not self.read_only:
                     self._emit_recall_saving(results, source="hybrid_recall")
                 return results
 
@@ -1104,7 +1135,7 @@ class ReijiMemoryEngine:
                     results.append(card_obj)
 
         results = results[:top_k]
-        if results and record_saving:
+        if results and record_saving and not self.read_only:
             self._emit_recall_saving(results, source="hybrid_recall")
         return results
 
@@ -1123,7 +1154,7 @@ class ReijiMemoryEngine:
             query,
             limit=limit,
             pad=pad,
-            enqueue_backfill=enqueue_backfill,
+            enqueue_backfill=enqueue_backfill and not self.read_only,
         )
 
     def status(self) -> dict[str, Any]:

@@ -727,8 +727,8 @@ def _cmd_mcp(engine: ReijiMemoryEngine, args: argparse.Namespace) -> int:
         engine=engine,
         read_only=bool(getattr(args, "read_only", False)),
     ) as server:
-        server.serve_stdio(framing=str(getattr(args, "framing", "auto") or "auto"))
-    return 0
+        rc = server.serve_stdio(framing=str(getattr(args, "framing", "auto") or "auto"))
+    return int(rc) if isinstance(rc, int) else 0
 
 
 def build_parser(
@@ -1124,9 +1124,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     probe = argparse.ArgumentParser(add_help=False)
     probe.add_argument("--home", default=None)
     probe.add_argument("--db", default=None)
-    known, _ = probe.parse_known_args(raw_argv)
+    probe.add_argument("--read-only", action="store_true", default=False)
+    known, rest = probe.parse_known_args(raw_argv)
+    read_only = bool(known.read_only) and next((a for a in rest if not a.startswith("-")), None) == "mcp"
 
-    with ReijiMemoryEngine(home=known.home, db_path=known.db) as engine:
+    with ReijiMemoryEngine(home=known.home, db_path=known.db, read_only=read_only) as engine:
         parser = build_parser(plugin_commands=engine.kernel.cli_commands)
         args = parser.parse_args(raw_argv)
 

@@ -337,6 +337,7 @@ class ReijiMcpServer:
             db_path=db_path,
             engine=engine,
             coordinator=coordinator,
+            read_only=bool(read_only),
         )
         self._read_only: bool = bool(read_only)
         self._initialized: bool = False
@@ -350,7 +351,7 @@ class ReijiMcpServer:
 
     @property
     def engine(self) -> ReijiMemoryEngine:
-        return self._plugin.get_engine()
+        return self._plugin.get_engine(read_only=self._read_only)
 
     @property
     def coordinator(self) -> SwarmCoordinator:
@@ -829,41 +830,19 @@ class ReijiMcpServer:
                 pad=safe_pad,
                 include_deep_slice=bool(include_deep_slice),
             )
-            emit_target: Any = raw_result
             if isinstance(raw_result, str):
                 try:
                     parsed = json.loads(raw_result)
-                    if isinstance(parsed, Mapping):
-                        emit_target = parsed
-                        payload: dict[str, Any] = dict(parsed)
-                        payload.setdefault("ok", True)
-                        payload.setdefault("mode", "reranker_plugin")
-                    else:
-                        payload = {
-                            "ok": True,
-                            "mode": "reranker_plugin",
-                            "query": query_text,
-                            "text": raw_result,
-                        }
                 except ValueError:
-                    payload = {
-                        "ok": True,
-                        "mode": "reranker_plugin",
-                        "query": query_text,
-                        "text": raw_result,
-                    }
-            elif isinstance(raw_result, Mapping):
-                payload = _serialize_item(raw_result)
-                payload.setdefault("ok", True)
-                payload.setdefault("mode", "reranker_plugin")
-                payload.setdefault("query", query_text)
-            else:
-                payload = {
-                    "ok": True,
-                    "mode": "reranker_plugin",
-                    "query": query_text,
-                    "results": _serialize_item(raw_result),
-                }
+                    parsed = None
+                if isinstance(parsed, (Mapping, list, tuple)):
+                    raw_result = parsed
+            emit_target = engine._filter_hybrid_results(raw_result)
+            payload = (_serialize_item(emit_target) if isinstance(emit_target, Mapping) else
+                       {"text": emit_target} if isinstance(emit_target, str) else {"results": _serialize_item(emit_target)})
+            payload.setdefault("ok", True)
+            payload.setdefault("mode", "reranker_plugin")
+            payload.setdefault("query", query_text)
 
             if not self._read_only:
                 emit_fn = getattr(engine, "_emit_recall_saving", None)

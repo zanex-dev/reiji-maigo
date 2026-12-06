@@ -95,7 +95,9 @@ class ReijiShinobuPlugin:
         debounce_sec: float = 2.0,
         load_plugins: bool = True,
         prefer_global_home: bool = False,
+        read_only: bool = False,
     ) -> None:
+        self._read_only: bool = bool(read_only)
         self._home: Path | str | None = home
         self._db_path: Path | str | None = db_path
         self._engine: ReijiMemoryEngine | None = (
@@ -118,7 +120,7 @@ class ReijiShinobuPlugin:
         self._bg_threads: list[threading.Thread] = []
         self._closed: bool = False
 
-    def get_engine(self, kernel: Any = None) -> ReijiMemoryEngine:
+    def get_engine(self, kernel: Any = None, *, read_only: bool | None = None) -> ReijiMemoryEngine:
         """Lazily initialize or return the bound ReijiMemoryEngine."""
         with self._lifecycle_lock:
             if self._closed:
@@ -153,23 +155,25 @@ class ReijiShinobuPlugin:
                     home=resolved_home,
                     db_path=self._db_path,
                     load_plugins=self._load_plugins,
+                    read_only=self._read_only if read_only is None else bool(read_only),
                 )
                 self._owns_engine = True
             return self._engine
 
-    def get_coordinator(self, kernel: Any = None, *, read_only: bool = False) -> SwarmCoordinator:
+    def get_coordinator(self, kernel: Any = None, *, read_only: bool | None = None) -> SwarmCoordinator:
         """Lazily initialize or return the bound SwarmCoordinator."""
         with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("ReijiShinobuPlugin is closed")
             if self._coordinator is None:
-                engine = self.get_engine(kernel)
+                effective_ro = self._read_only if read_only is None else bool(read_only)
+                engine = self.get_engine(kernel, read_only=effective_ro)
                 self._coordinator = SwarmCoordinator(
                     engine,
                     runner=self._runner,
                     async_scribe=self._async_scribe,
                     debounce_sec=self._debounce_sec,
-                    read_only=read_only,
+                    read_only=effective_ro,
                 )
                 self._owns_coordinator = True
             return self._coordinator
@@ -245,6 +249,20 @@ class ReijiShinobuPlugin:
                     self._bg_threads.clear()
                 else:
                     engine = None
+                    worker_thread = getattr(getattr(coordinator, "async_worker", None), "_thread", None)
+                    if (not exited and not any(t.is_alive() for t in self._bg_threads)
+                            and isinstance(worker_thread, threading.Thread)):
+                        def wait_for_scribe() -> None:
+                            worker_thread.join()
+                            current = threading.current_thread()
+                            with self._bg_lock:
+                                self._bg_threads = [t for t in self._bg_threads if t is not current]
+                                cleanup = self._closed and not self._bg_threads
+                            if cleanup:
+                                self.close(timeout=0)
+                        waiter = threading.Thread(target=wait_for_scribe, name="reiji-async-scribe-waiter", daemon=True)
+                        self._bg_threads = [waiter]
+                        waiter.start()
             if engine is not None and self._owns_engine:
                 engine.close()
 
@@ -261,7 +279,8 @@ class ReijiShinobuPlugin:
     def build_tools(self, kernel: Any = None, *, read_only: bool = False) -> list[Any]:
         """Construct the four tail-end memory tools as ToolSpec-compatible objects."""
         spec_cls = _resolve_tool_spec_cls()
-        engine = self.get_engine(kernel)
+        read_only = self._read_only or read_only
+        engine = self.get_engine(kernel, read_only=read_only)
 
         def handle_pool_snapshot(
             *,
@@ -383,13 +402,14 @@ class ReijiShinobuPlugin:
                     query_tags or [],
                     min_tag_hits=int(min_tag_hits),
                     top_k=int(top_k),
+                    record_saving=not read_only,
                 )
                 if query_tags
                 else []
             )
             deep_hits: list[dict[str, Any]] = []
             if not cards and fallback_level3 and query:
-                deep_hits = engine.deep_slice(query, limit=int(top_k), pad=int(pad))
+                deep_hits = engine.deep_slice(query, limit=int(top_k), pad=int(pad), enqueue_backfill=not read_only)
             return json.dumps(
                 {
                     "ok": True,
@@ -476,6 +496,7 @@ class ReijiShinobuPlugin:
                 domain=domain,
                 query_tags=query_tags or (),
                 top_k=max(1, int(top_k)),
+                record_saving=not read_only,
             )
             items = [
                 h.to_dict() if hasattr(h, "to_dict") and callable(h.to_dict) else h
@@ -496,8 +517,9 @@ class ReijiShinobuPlugin:
             seals = engine.verify_card_seals()
             if read_only:
                 with engine.db.read_connection() as conn:
-                    actions = dict(conn.execute("SELECT action, COUNT(*) FROM audit_chain GROUP BY action"))
-                    details = conn.execute("SELECT detail_json FROM audit_chain WHERE action='turn_sanitized'").fetchall()
+                    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    actions = dict(conn.execute("SELECT action, COUNT(*) FROM audit_chain GROUP BY action")) if "audit_chain" in tables else {}
+                    details = conn.execute("SELECT detail_json FROM audit_chain WHERE action='turn_sanitized'").fetchall() if "audit_chain" in tables else []
                     redacted = blindfolded = 0
                     for row in details:
                         try:
@@ -506,7 +528,7 @@ class ReijiShinobuPlugin:
                             detail = {}
                         redacted += int(detail.get('redaction_count') or 0)
                         blindfolded += int(detail.get('blindfold_count') or 0)
-                    pending = conn.execute("SELECT COUNT(*) FROM mutation_reviews WHERE status='pending'").fetchone()[0]
+                    pending = conn.execute("SELECT COUNT(*) FROM mutation_reviews WHERE status='pending'").fetchone()[0] if "mutation_reviews" in tables else 0
                 blocked = sum(count for action, count in actions.items() if action.lower().startswith('mutation_blocked:'))
                 summary = {
                     'redactions': redacted + blindfolded,
@@ -1196,6 +1218,7 @@ def create_plugin(
     debounce_sec: float = 2.0,
     load_plugins: bool = True,
     prefer_global_home: bool = False,
+    read_only: bool = False,
 ) -> ReijiShinobuPlugin:
     """Factory creating a standalone, duck-typed Reiji-Maigo plugin for ShinobuKernel."""
     return ReijiShinobuPlugin(
@@ -1208,6 +1231,7 @@ def create_plugin(
         debounce_sec=debounce_sec,
         load_plugins=load_plugins,
         prefer_global_home=prefer_global_home,
+        read_only=read_only,
     )
 
 
