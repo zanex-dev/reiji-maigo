@@ -62,6 +62,40 @@ class _PartialCrashPlugin:
 
 
 class TestCoreContracts(unittest.TestCase):
+    def test_from_dict_preserves_types_and_rejects_invalid_fields(self) -> None:
+        span = SourceSpan("ep", 1, 2).to_dict()
+        event = PoolEvent("ev", "title", "proj", "active", ("step",), "", (), 0, "now", "now").to_dict()
+        card = MemoryCard("card", "proj", "fact", "title", {}, "active", "now", None, None, ("tag",), ()).to_dict()
+        for cls, data, fields in (
+            (SourceSpan, span, tuple(span)),
+            (PoolEvent, event, ("event_id", "title", "scope", "status", "checkpoint_summary", "hit_count", "dormant_nights", "created_at", "last_touched_at")),
+            (MemoryCard, card, ("card_id", "domain", "card_type", "title", "lifecycle_status", "valid_from", "foresight_note")),
+        ):
+            for field in fields:
+                for bad in (None, True, 1.9):
+                    with self.subTest(cls=cls.__name__, field=field, bad=bad):
+                        with self.assertRaises((TypeError, ValueError)):
+                            cls.from_dict({**data, field: bad})
+            for bad in (None, [], "invalid"):
+                with self.assertRaises((TypeError, ValueError)):
+                    cls.from_dict(bad)
+        for cls, data, field, bad in (
+            (SourceSpan, span, "turn_start", "1"),
+            (PoolEvent, event, "steps", [None]),
+            (PoolEvent, event, "steps", "step"),
+            (PoolEvent, event, "spans", [None]),
+            (MemoryCard, card, "tags", [True]),
+            (MemoryCard, card, "tags", "tag"),
+            (MemoryCard, card, "spans", {}),
+            (MemoryCard, card, "state", False),
+            *((MemoryCard, card, field, 1.9) for field in ("valid_to", "superseded_by", "foresight_until")),
+        ):
+            with self.subTest(field=field, bad=bad), self.assertRaises((TypeError, ValueError)):
+                cls.from_dict({**data, field: bad})
+        for seq in (list, tuple):
+            self.assertEqual(PoolEvent.from_dict({**event, "steps": seq(["step"]), "spans": seq([span])}).spans, (SourceSpan("ep", 1, 2),))
+            self.assertEqual(MemoryCard.from_dict({**card, "tags": seq(["tag"]), "spans": seq([span])}).tags, ("tag",))
+
     def test_locked_domains_and_validation(self) -> None:
         self.assertEqual(LOCKED_DOMAINS, ("proj", "infra", "research", "companion", "life"))
         for domain in LOCKED_DOMAINS:
@@ -191,6 +225,90 @@ class TestHookBus(unittest.TestCase):
 
 
 class TestReijiKernel(unittest.TestCase):
+    def test_close_lifo_isolation_idempotence_and_replacement(self) -> None:
+        kernel = ReijiKernel(env={})
+        closed = []
+        first, broken, replacement = (mock.Mock(spec=["close"]) for _ in range(3))
+        first.close.side_effect = lambda: closed.append("first")
+        def fail_close():
+            closed.append("broken")
+            raise RuntimeError("close failed")
+        broken.close.side_effect = fail_close
+        replacement.close.side_effect = lambda: closed.append("replacement")
+        kernel.register_plugin(first, name="first")
+        kernel.register_plugin(broken, name="broken")
+        kernel.register_plugin(replacement, name="first")
+        self.assertEqual(closed, ["first"])
+        with self.assertLogs("reiji_maigo.core.kernel", level="WARNING"):
+            kernel.close()
+        kernel.close()
+        self.assertEqual(closed, ["first", "replacement", "broken"])
+        broken.close.assert_called_once_with()
+        replacement.close.assert_called_once_with()
+        self.assertEqual(kernel._plugin_instances, {})
+
+    def test_replacement_removes_slots_and_preserves_shared_instances(self) -> None:
+        kernel = ReijiKernel(env={})
+        first, second = _HealthyPlugin(), _HealthyPlugin()
+        first.close, second.close = mock.Mock(), mock.Mock()
+        self.assertEqual(kernel.register_plugin(first).status, "loaded")
+        self.assertEqual(kernel.register_plugin(second).status, "loaded")
+        first.close.assert_called_once_with()
+        self.assertEqual(len(kernel.hooks.handlers("memory.saved")), 1)
+        kernel.close()
+        self.assertEqual(kernel.hooks.handlers("memory.saved"), ())
+        self.assertEqual(kernel.cli_commands, {})
+        self.assertIsNone(kernel.get_provider("reranker"))
+        shared = mock.Mock(spec=["close"])
+        kernel.register_plugin(shared, name="a")
+        kernel.register_plugin(shared, name="b")
+        kernel.register_plugin(object(), name="b")
+        shared.close.assert_not_called()
+        kernel.close()
+        shared.close.assert_called_once_with()
+
+    def test_engine_cleanup_covers_constructor_failure_and_kernel_close_failure(self) -> None:
+        from reiji_maigo.engine import ReijiMemoryEngine
+        from reiji_maigo.storage import ReijiDatabase
+        kernel = ReijiKernel(env={})
+        db = ReijiDatabase()
+        self.addCleanup(db.close)
+        plugin = mock.Mock(spec=["close"])
+        plugin.close.side_effect = lambda: self.assertFalse(db._closed)
+        def load_then_fail(_):
+            kernel.register_plugin(plugin, name="owned")
+            raise RuntimeError("construction failed")
+        with mock.patch("reiji_maigo.plugins.register_builtin_plugins", side_effect=load_then_fail), mock.patch.object(kernel, "load_plugins"), mock.patch("reiji_maigo.engine.ReijiDatabase", return_value=db):
+            with self.assertRaisesRegex(RuntimeError, "construction failed"):
+                ReijiMemoryEngine(kernel=kernel, db_path=":memory:", signing_key=b"test")
+        plugin.close.assert_called_once_with()
+        self.assertTrue(db._closed)
+        engine = ReijiMemoryEngine(db_path=":memory:", load_plugins=False)
+        with mock.patch.object(engine.kernel, "close", side_effect=RuntimeError("kernel failed")), self.assertLogs("reiji_maigo.engine", level="WARNING"):
+            engine.close()
+        self.assertTrue(engine.db._closed)
+        engine.close()
+
+    def test_registration_failure_closes_once_and_restores_default_provider(self) -> None:
+        kernel = ReijiKernel(env={})
+        survivor = object()
+        kernel.register_providers("reranker", "survivor", survivor)
+        for source in ("direct", "entry_point"):
+            plugin = _PartialCrashPlugin()
+            plugin.close = mock.Mock(side_effect=RuntimeError("close failed"))
+            with self.assertLogs("reiji_maigo.core.kernel", level="WARNING"):
+                if source == "direct":
+                    record = kernel.register_plugin(plugin)
+                else:
+                    record, = kernel.load_plugins(entry_points_provider=lambda _: [_FakeEntryPoint(plugin.name, lambda: lambda: plugin)])
+            self.assertEqual(record.status, "failed")
+            plugin.close.assert_called_once_with()
+            self.assertNotIn("ghost_cmd", kernel.cli_commands)
+            self.assertEqual(kernel.hooks.handlers("memory.saved"), ())
+            self.assertIs(kernel.get_provider("reranker"), survivor)
+        kernel.close()
+        plugin.close.assert_called_once_with()
+
     def test_env_helpers_and_home_resolution(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             env = {

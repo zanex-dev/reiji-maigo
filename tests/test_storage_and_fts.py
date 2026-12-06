@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -68,6 +69,44 @@ class TokenizerTests(unittest.TestCase):
 
 
 class ReijiDatabaseTests(unittest.TestCase):
+    def test_nested_transactions_preserve_outer_ownership_and_savepoints(self) -> None:
+        with ReijiDatabase() as db:
+            with self.assertRaisesRegex(RuntimeError, "outer"):
+                with db.transaction() as conn:
+                    db.append_turn("ep", "user", "outer")
+                    with db.transaction():
+                        db.append_turn("ep", "user", "inner")
+                    self.assertTrue(conn.in_transaction)
+                    raise RuntimeError("outer")
+            with db.transaction() as conn:
+                db.append_turn("ep", "user", "kept")
+                with self.assertRaisesRegex(RuntimeError, "inner"):
+                    with db.transaction():
+                        db.append_turn("ep", "user", "discarded")
+                        raise RuntimeError("inner")
+                db.append_turn("ep", "user", "also kept")
+            self.assertEqual([r[0] for r in conn.execute("SELECT content FROM raw_turns")], ["kept", "also kept"])
+            self.assertEqual(db._tx_depth, 0)
+            self.assertFalse(conn.in_transaction)
+            conn.execute("BEGIN")
+            with db.transaction():
+                db.append_turn("ep", "user", "external transaction")
+            self.assertTrue(conn.in_transaction)
+            conn.rollback()
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM raw_turns").fetchone()[0], 2)
+
+    def test_immediate_transaction_acquires_write_lock_before_first_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, ReijiDatabase(Path(tmp) / "lock.db") as db, closing(sqlite3.connect(db.db_path, timeout=0)) as other:
+            with db.transaction(immediate=True):
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    other.execute("BEGIN IMMEDIATE")
+            other.execute("BEGIN IMMEDIATE")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                with db.transaction(immediate=True):
+                    self.fail("lock acquisition must fail")
+            self.assertEqual(db._tx_depth, 0)
+            other.rollback()
+
     def test_wal_pragmas_and_full_schema_on_file_db(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_file = Path(tmpdir) / "nested" / "reiji.sqlite3"

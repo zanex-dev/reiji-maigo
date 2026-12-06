@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 import json
+import logging
 from pathlib import Path
 import secrets
 from typing import Any
@@ -215,15 +216,17 @@ class ReijiMemoryEngine:
 
                 register_builtin_plugins(self.kernel)
         except BaseException:
-            try:
-                self.db.close()
-            except Exception:
-                pass
+            self.close()
             raise
 
     def close(self) -> None:
-        """Close the underlying SQLite database connection."""
-        self.db.close()
+        """Close owned plugins before releasing the SQLite connection."""
+        try:
+            self.kernel.close()
+        except Exception:
+            logging.getLogger(__name__).warning("Kernel close failed", exc_info=True)
+        finally:
+            self.db.close()
 
     def __enter__(self) -> ReijiMemoryEngine:
         return self

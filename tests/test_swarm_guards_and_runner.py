@@ -336,6 +336,31 @@ class TestSwarmRunner(unittest.TestCase):
 
 
 class TestSwarmTablesAndRoleGuards(unittest.TestCase):
+    def test_first_swarm_ddl_and_writes_rollback_with_outer_transaction(self) -> None:
+        db = self.engine.db
+        with self.assertRaisesRegex(RuntimeError, "outer"):
+            with db.transaction():
+                db.append_turn("ep", "user", "must roll back")
+                ensure_swarm_tables(db)
+                save_pool_event_note(db, "event", {"summary": "must roll back"})
+                record_swarm_telemetry(db, role="scribe", action="digest", metrics={})
+                raise RuntimeError("outer")
+        with db.read_connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM raw_turns").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('pool_event_notes', 'swarm_telemetry')").fetchone()[0], 0)
+        self.assertIsNone(get_pool_event_note(db, "event"))
+        self.assertEqual(list_swarm_telemetry(db), [])
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            save_pool_event_note(db, "event", {"summary": "retry"})
+            record_swarm_telemetry(db, role="scribe", action="digest", metrics={})
+        finally:
+            conn.set_trace_callback(None)
+        self.assertFalse(any("CREATE " in s.upper() for s in statements))
+        self.assertEqual(get_pool_event_note(db, "event"), {"summary": "retry"})
+        self.assertEqual(len(list_swarm_telemetry(db)), 1)
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.engine = ReijiMemoryEngine(

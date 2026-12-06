@@ -13,33 +13,43 @@ Three mutually isolated worker capability proxies:
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+from weakref import WeakSet
 
 if TYPE_CHECKING:
     from reiji_maigo import SourceSpan
     from reiji_maigo.engine import ReijiMemoryEngine
     from reiji_maigo.storage.sqlite_engine import ReijiDatabase
 
-_SWARM_SCHEMA_SQL = """
+_SWARM_SCHEMA_SQL = (
+    """
 CREATE TABLE IF NOT EXISTS pool_event_notes (
     event_id TEXT PRIMARY KEY,
     detail_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
-);
+)
+    """,
 
+    """
 CREATE TABLE IF NOT EXISTS swarm_telemetry (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     role TEXT NOT NULL,
     action TEXT NOT NULL,
     metrics_json TEXT NOT NULL,
     created_at TEXT NOT NULL
-);
+)
+    """,
 
+    """
 CREATE INDEX IF NOT EXISTS idx_swarm_telemetry_role_created
-    ON swarm_telemetry (role, created_at DESC);
-"""
+    ON swarm_telemetry (role, created_at DESC)
+    """,
+)
+_INITIALIZED_DATABASES: WeakSet[ReijiDatabase] = WeakSet()
+_SCHEMA_LOCK = threading.RLock()
 
 
 def _utc_now_iso() -> str:
@@ -48,8 +58,15 @@ def _utc_now_iso() -> str:
 
 def ensure_swarm_tables(db: ReijiDatabase) -> None:
     """Idempotently create ``pool_event_notes`` and ``swarm_telemetry`` tables."""
-    with db.transaction() as conn:
-        conn.executescript(_SWARM_SCHEMA_SQL)
+    with db.read_connection() as conn, _SCHEMA_LOCK:
+        if db in _INITIALIZED_DATABASES:
+            return
+        with db.transaction():
+            for statement in _SWARM_SCHEMA_SQL:
+                conn.execute(statement)
+        # Nested DDL can still be rolled back by its caller; cache only committed tables.
+        if not conn.in_transaction:
+            _INITIALIZED_DATABASES.add(db)
 
 
 def save_pool_event_note(

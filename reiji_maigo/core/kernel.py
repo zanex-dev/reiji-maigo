@@ -261,6 +261,7 @@ class ReijiKernel:
         }
         self._default_providers: dict[str, str] = {}
         self._plugin_records: dict[str, PluginRecord] = {}
+        self._plugin_instances: dict[str, Any] = {}
         self._active_plugin_name: str | None = None
 
     # ------------------------------------------------------------------
@@ -432,6 +433,23 @@ class ReijiKernel:
     # ------------------------------------------------------------------
     # Plugin registration & entry_points discovery
     # ------------------------------------------------------------------
+    def _close_plugin(self, plugin: Any, name: str) -> None:
+        if any(instance is plugin for instance in self._plugin_instances.values()):
+            return
+        try:
+            close = getattr(plugin, "close", None)
+            if callable(close):
+                close()
+        except Exception as exc:
+            logger.warning("Plugin %r failed during close: %s", name, exc)
+
+    def close(self) -> None:
+        """Release owned plugins in reverse registration order, isolating failures."""
+        while self._plugin_instances:
+            name, plugin = self._plugin_instances.popitem()
+            self._rollback_plugin(name)
+            self._close_plugin(plugin, name)
+
     def _rollback_plugin(self, plugin_name: str) -> None:
         self.hooks.unregister_plugin(plugin_name)
         for cmd_name in [
@@ -467,6 +485,11 @@ class ReijiKernel:
             self._plugin_records[plugin_name] = record
             return record
 
+        previous = self._plugin_instances.pop(plugin_name, None)
+        if previous is not None:
+            self._rollback_plugin(plugin_name)
+            if previous is not plugin:
+                self._close_plugin(previous, plugin_name)
         invoked_slots: list[str] = []
         prev_owner = self._active_plugin_name
         self._active_plugin_name = plugin_name
@@ -478,6 +501,7 @@ class ReijiKernel:
                     invoked_slots.append(slot_name)
         except Exception as exc:  # noqa: BLE001 — fault isolation boundary
             self._rollback_plugin(plugin_name)
+            self._close_plugin(plugin, plugin_name)
             logger.warning("Plugin %r failed during registration: %s", plugin_name, exc)
             record = PluginRecord(
                 name=plugin_name,
@@ -498,6 +522,7 @@ class ReijiKernel:
             slots=tuple(invoked_slots),
         )
         self._plugin_records[plugin_name] = record
+        self._plugin_instances[plugin_name] = plugin
         return record
 
     def load_plugins(

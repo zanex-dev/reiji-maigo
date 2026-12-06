@@ -163,6 +163,7 @@ class ReijiDatabase:
     def __init__(self, db_path: Path | str = ":memory:") -> None:
         self._db_path = str(db_path)
         self._lock = threading.RLock()
+        self._tx_depth = 0
         self._closed = False
 
         is_memory = self._db_path == ":memory:" or self._db_path.startswith("file:")
@@ -215,11 +216,32 @@ class ReijiDatabase:
         self.close()
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
         """Acquire the database RLock and execute a transactional block."""
         with self._lock:
-            with self._conn:
+            depth = self._tx_depth
+            savepoint = f"reiji_sp_{depth}" if depth or self._conn.in_transaction else None
+            self._conn.execute(
+                f"SAVEPOINT {savepoint}" if savepoint else "BEGIN IMMEDIATE" if immediate else "BEGIN"
+            )
+            self._tx_depth += 1
+            try:
                 yield self._conn
+                if savepoint:
+                    self._conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                else:
+                    self._conn.commit()
+            except BaseException:
+                if savepoint:
+                    try:
+                        self._conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                    finally:
+                        self._conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                else:
+                    self._conn.rollback()
+                raise
+            finally:
+                self._tx_depth = depth
 
     @contextmanager
     def read_connection(self) -> Iterator[sqlite3.Connection]:

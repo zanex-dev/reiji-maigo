@@ -47,10 +47,12 @@ class SourceSpan:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SourceSpan:
+        if not isinstance(data, Mapping):
+            raise TypeError("SourceSpan data must be a mapping")
         return cls(
-            episode_id=str(data["episode_id"]),
-            turn_start=int(data["turn_start"]),
-            turn_end=int(data["turn_end"]),
+            episode_id=data["episode_id"],
+            turn_start=data["turn_start"],
+            turn_end=data["turn_end"],
         )
 
 
@@ -87,6 +89,9 @@ class PoolEvent:
             raise ValueError("PoolEvent.hit_count must be a non-negative int")
         if isinstance(self.dormant_nights, bool) or not isinstance(self.dormant_nights, int) or self.dormant_nights < 0:
             raise ValueError("PoolEvent.dormant_nights must be a non-negative int")
+        for field in ("checkpoint_summary", "created_at", "last_touched_at"):
+            if not isinstance(getattr(self, field), str):
+                raise TypeError(f"PoolEvent.{field} must be a string")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -105,26 +110,32 @@ class PoolEvent:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PoolEvent:
+        if not isinstance(data, Mapping):
+            raise TypeError("PoolEvent data must be a mapping")
         raw_spans = data.get("spans")
         raw_spans = () if raw_spans is None else raw_spans
+        if not isinstance(raw_spans, (list, tuple)):
+            raise TypeError("PoolEvent.spans must be a list or tuple")
         spans = tuple(
             s if isinstance(s, SourceSpan) else SourceSpan.from_dict(s)
             for s in raw_spans
         )
         raw_steps = data.get("steps")
         raw_steps = () if raw_steps is None else raw_steps
+        if not isinstance(raw_steps, (list, tuple)):
+            raise TypeError("PoolEvent.steps must be a list or tuple")
         return cls(
-            event_id=str(data["event_id"]),
-            title=str(data["title"]),
-            scope=str(data["scope"]),
-            status=str(data["status"]),
-            steps=tuple(str(step) for step in raw_steps),
-            checkpoint_summary=str(data.get("checkpoint_summary", "")),
+            event_id=data["event_id"],
+            title=data["title"],
+            scope=data["scope"],
+            status=data["status"],
+            steps=tuple(raw_steps),
+            checkpoint_summary=data.get("checkpoint_summary", ""),
             spans=spans,
-            hit_count=int(data.get("hit_count", 0)),
-            created_at=str(data["created_at"]),
-            last_touched_at=str(data["last_touched_at"]),
-            dormant_nights=int(data.get("dormant_nights", 0)),
+            hit_count=data.get("hit_count", 0),
+            created_at=data["created_at"],
+            last_touched_at=data["last_touched_at"],
+            dormant_nights=data.get("dormant_nights", 0),
         )
 
 
@@ -164,6 +175,12 @@ class MemoryCard:
             raise TypeError("MemoryCard.tags must be a tuple[str, ...]")
         if not isinstance(self.spans, tuple) or not all(isinstance(s, SourceSpan) for s in self.spans):
             raise TypeError("MemoryCard.spans must be a tuple[SourceSpan, ...]")
+        if not isinstance(self.foresight_note, str):
+            raise TypeError("MemoryCard.foresight_note must be a string")
+        for field in ("valid_to", "superseded_by", "foresight_until"):
+            value = getattr(self, field)
+            if value is not None and not isinstance(value, str):
+                raise TypeError(f"MemoryCard.{field} must be a string or None")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -184,26 +201,32 @@ class MemoryCard:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> MemoryCard:
+        if not isinstance(data, Mapping):
+            raise TypeError("MemoryCard data must be a mapping")
         raw_spans = data.get("spans")
         raw_spans = () if raw_spans is None else raw_spans
+        if not isinstance(raw_spans, (list, tuple)):
+            raise TypeError("MemoryCard.spans must be a list or tuple")
         spans = tuple(
             s if isinstance(s, SourceSpan) else SourceSpan.from_dict(s)
             for s in raw_spans
         )
         raw_tags = data.get("tags")
         raw_tags = () if raw_tags is None else raw_tags
+        if not isinstance(raw_tags, (list, tuple)):
+            raise TypeError("MemoryCard.tags must be a list or tuple")
         return cls(
-            card_id=str(data["card_id"]),
-            domain=str(data["domain"]),
-            card_type=str(data["card_type"]),
-            title=str(data["title"]),
-            state=dict(data.get("state") or {}),
-            lifecycle_status=str(data["lifecycle_status"]),
-            valid_from=str(data["valid_from"]),
-            valid_to=None if data.get("valid_to") is None else str(data["valid_to"]),
-            superseded_by=None if data.get("superseded_by") is None else str(data["superseded_by"]),
-            tags=tuple(str(tag) for tag in raw_tags),
+            card_id=data["card_id"],
+            domain=data["domain"],
+            card_type=data["card_type"],
+            title=data["title"],
+            state={} if data.get("state") is None else data["state"],
+            lifecycle_status=data["lifecycle_status"],
+            valid_from=data["valid_from"],
+            valid_to=data.get("valid_to"),
+            superseded_by=data.get("superseded_by"),
+            tags=tuple(raw_tags),
             spans=spans,
-            foresight_note=str(data.get("foresight_note", "")),
-            foresight_until=None if data.get("foresight_until") is None else str(data["foresight_until"]),
+            foresight_note=data.get("foresight_note", ""),
+            foresight_until=data.get("foresight_until"),
         )

@@ -337,6 +337,7 @@ class TestRoiLedgerPlugin(unittest.TestCase):
             {"REIJI_MAIGO_DISABLE_PLUGINS": "0", "REIJI_MAIGO_DISABLED_PLUGINS": ""},
         ):
             engine = ReijiMemoryEngine(db_path=":memory:", load_plugins=True)
+        self.addCleanup(engine.close)
         ledger = RoiLedger(engine.db)
 
         card_a = engine.cards.create_card(
