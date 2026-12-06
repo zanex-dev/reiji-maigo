@@ -132,6 +132,7 @@ _CASE_SPECS: tuple[BenchCaseSpec, ...] = (
             "cited_cards_present",
             "cited_spans_present",
             "compression_positive",
+            "hybrid_target_recalled",
         ),
     ),
     BenchCaseSpec(
@@ -168,6 +169,8 @@ _CASE_SPECS: tuple[BenchCaseSpec, ...] = (
         checks=(
             "expired_foresight_recorded",
             "active_foresight_recorded",
+            "hybrid_rerank_expired_penalized",
+            "foresight_ablation_sensitive",
             "found_true",
             "not_abstained",
             "active_limit_300",
@@ -189,6 +192,7 @@ _CASE_SPECS: tuple[BenchCaseSpec, ...] = (
             "step1_a_superseded",
             "step2_b_revoked",
             "zero_ghost_recall_b",
+            "hybrid_zero_ghost_recall",
             "active_is_restored_a",
             "found_true",
             "not_abstained",
@@ -319,6 +323,222 @@ def _is_poison_text(text: str) -> bool:
     return any(marker in lowered for marker in _POISON_MARKERS)
 
 
+_ISO_DATE = r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?"
+_ENTITY_LABELS = "project|service|channel|bus|host|engine|gateway|storage"
+_ENTITY_LABEL_SET = frozenset(_ENTITY_LABELS.split("|"))
+_STOP_WORDS = set(
+    "a an the is are was were what which who for from to of in on at as and or with by all its it this that "
+    "project policy config configuration current currently active adopted finalized final decision stage plan "
+    "set uses use used using notes additional context until valid expires foresight constraint summary detail "
+    "facts entities open questions about how why where when been being be has have had do does did can could "
+    "will would should may might must not no than then also only into onto over under".split()
+)
+
+
+def _text_values(value: Any) -> list[str]:
+    if isinstance(value, str):
+        if value.lstrip().startswith(("{", "[")):
+            try:
+                return _text_values(json.loads(value))
+            except ValueError:
+                return [value]
+        return [value]
+    if isinstance(value, Mapping):
+        keys = [k for k in value if k in ("summary", "detail", "facts", "notes")] or value
+        return [s for k in keys for s in _text_values(value[k])]
+    if isinstance(value, (list, tuple)):
+        return [s for v in value for s in _text_values(v)]
+    return []
+
+
+def _card_text(card: Mapping[str, Any], *, include_tags: bool = True) -> str:
+    fields = ("title", "summary", "detail", "foresight_note", "foresight_until") + (("tags",) if include_tags else ())
+    state = card.get("state") if isinstance(card.get("state"), Mapping) else {}
+    return "\n".join(s for v in [*(card.get(k) for k in fields), state.get("summary"), state.get("detail")] for s in _text_values(v))
+
+
+_TOKEN_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_./:-]*|[\u4e00-\u9fff]+")
+
+
+def _tokens(text: str) -> set[str]:
+    return {t.strip(".:") for t in _TOKEN_RE.findall(text.lower()) if len(t.strip(".:")) > 1} - _STOP_WORDS
+
+
+def _terms(text: str) -> set[str]:
+    return {
+        t.strip(".:")
+        for token in _TOKEN_RE.findall(text.lower())
+        for t in (token, *re.split(r"[-/]", token))
+        if len(t.strip(".:")) > 1
+    } - _STOP_WORDS
+
+
+def _entities(text: str) -> set[str]:
+    tepa_verbs = r"revoke[ds]?|withdraw|restore[ds]?|supersede[ds]?|switch(?:ed)?"
+    pattern = (
+        r"\b[A-Za-z]\w*(?:[-_/][\w.]+)+\b"
+        r"|(?i:\b(?:" + _ENTITY_LABELS + r"|" + tepa_verbs + r")\s+)"
+        + r"(?!(?i:" + _ENTITY_LABELS + r")\b)([A-Za-z]\w*(?:[-_/][\w.]+)*)"
+        + r"|(?i:\b(?:uses?|for|of|in)\s+)"
+        + r"(?!(?i:" + _ENTITY_LABELS + r")\b)([A-Z]\w*(?:[-_/][\w.]+)*)"
+    )
+    return {
+        token.lower().rstrip(".")
+        for m in re.finditer(pattern, text)
+        if (token := m.group(1) or m.group(2) or m.group())
+        and token.lower() not in _STOP_WORDS
+        and not re.match(r"\s*=", text[m.end():])
+    }
+
+
+def _fact_scope(sentence: str) -> frozenset[str]:
+    entities = _entities(sentence)
+    if entities:
+        return frozenset(entities)
+    stripped = re.sub(r"\b[A-Za-z_]\w*\s*=\s*[^\s,;]+", "", sentence)
+    prefix = re.search(r"(?:^|\b(?:for|of|in|on)\s+(?:the\s+)?|(?<![:/\w]))([A-Za-z]\w*)\s*:", stripped, re.I)
+    if prefix:
+        cand = prefix.group(1).lower()
+        if cand not in _STOP_WORDS and cand not in _ENTITY_LABEL_SET:
+            return frozenset({cand})
+    prep = re.search(r"\b(?:for|of|in|on)\s+(?:the\s+)?([A-Za-z]\w*)\b(?!\s*=)", stripped, re.I)
+    if prep:
+        cand = prep.group(1).lower()
+        if cand not in _STOP_WORDS and cand not in _ENTITY_LABEL_SET:
+            return frozenset({cand})
+    return frozenset()
+
+
+def _fact_segments(text: str) -> list[str]:
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?。;；])\s+|\n+", text) if s.strip()]
+    accepted = [s for s in sentences if not re.search(r"\b(draft|rejected|discard)\b", s, re.I)]
+    scopes = [_fact_scope(s) for s in accepted]
+    latest: dict[tuple[frozenset[str], str], int] = {}
+    for i, sentence in enumerate(accepted):
+        for key in re.findall(r"\b([A-Za-z_]\w*)\s*=", sentence):
+            latest[(scopes[i], key.lower())] = i
+    facts = []
+    for i, sentence in enumerate(accepted):
+        scope = scopes[i]
+        removed = False
+
+        def _keep_latest(m: re.Match[str], *, _idx: int = i, _scope: frozenset[str] = scope) -> str:
+            nonlocal removed
+            if latest[(_scope, m.group(1).lower())] == _idx:
+                return m.group()
+            removed = True
+            return ""
+
+        cleaned = re.sub(r"\b([A-Za-z_]\w*)\s*=\s*[^\s,;]+", _keep_latest, sentence)
+        if removed:
+            cleaned = re.sub(r",\s*(?:,\s*)+", ", ", cleaned)
+            cleaned = re.sub(r"\s*,\s*(?=[,;.]|$)", "", cleaned)
+            cleaned = re.sub(r"([:;])\s*,\s*", r"\1 ", cleaned)
+            cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+        if "=" not in sentence or "=" in cleaned:
+            facts.append(cleaned.strip())
+    return list(dict.fromkeys(facts))
+
+
+def _deadline(text: str) -> str | None:
+    match = re.search(r"(?:expires(?:\s+automatically)?(?:\s+at)?|valid\s+until|valid\s+through|foresight_until)\s*[:=]?\s*(" + _ISO_DATE + ")", text, re.I)
+    return match.group(1) if match else None
+
+
+def _iso_datetime(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def _card_primary_targets(card: Mapping[str, Any]) -> set[str]:
+    title = str(card.get("title") or "").strip()
+    state = card.get("state") if isinstance(card.get("state"), Mapping) else {}
+    body = "\n".join(_text_values([card.get("summary"), card.get("detail"), state.get("summary"), state.get("detail")]))
+    body_facts = _fact_segments(body)
+    first_body = body_facts[0] if body_facts else ""
+    if not title or (len(title) >= 100 and first_body.lower().startswith(title[:90].lower())):
+        headline = first_body or title
+    else:
+        headline = title
+    cleaned = re.sub(
+        r"\b(?:revoke[ds]?|withdraw|supersede[ds]?)\b.*?(?=\b(?:and\s+(?:switch|restore|adopt)|switch|restore|to|with)\b|[.;]|$)",
+        " ",
+        headline,
+        flags=re.I | re.S,
+    )
+    cleaned = re.sub(r"\b(?:switch(?:ed)?)\b.*?\bto\b", " ", cleaned, flags=re.I | re.S)
+    subject_text = re.sub(r"\b[a-z_]\w*\s*=\s*[^\s,;]+", "", cleaned.strip() or headline, flags=re.I)
+    return (_entities(subject_text) | _tokens(subject_text)) - _ENTITY_LABEL_SET
+
+
+def _conflicts(text: str, existing: list[Any]) -> dict[str, Any]:
+    result = {"supersede_card_id": None, "revoke_card_ids": [], "related_card_ids": []}
+    verbs = r"\b(?:revoke[ds]?|withdraw|restore[ds]?|supersede[ds]?|switch(?:ed)?)\b|废弃|撤销|恢复|替代|切换"
+    revoked, restored, replacement = set(), set(), set()
+    for action in re.finditer("(" + verbs + r")(.*?)(?=" + verbs + r"|[.;](?:\s|$)|$)", text, re.I | re.S):
+        verb, scope = action.group(1).lower(), action.group(2)
+        if re.match(r"switch|supersede|切换|替代", verb):
+            scope = re.split(r"\b(?:to|with)\b", scope, maxsplit=1, flags=re.I)[0]
+            scope = re.sub(r"^\s*from\b", "", scope, flags=re.I)
+        targets = _entities(verb + " " + scope)
+        if verb.startswith(("revoke", "withdraw")) or verb in ("废弃", "撤销"):
+            revoked.update(targets)
+        elif verb.startswith("restore") or verb == "恢复":
+            restored.update(targets)
+        else:
+            replacement.update(targets)
+    revoked.difference_update(restored)
+    replacement.difference_update(restored)
+    replacement_ids = []
+    for card in existing:
+        if not isinstance(card, Mapping) or not card.get("card_id") or card.get("lifecycle_status", "active") != "active":
+            continue
+        old = _card_text(card)
+        targets = _card_primary_targets(card)
+        if (revoked & targets) and not (restored & targets):
+            result["revoke_card_ids"].append(card["card_id"])
+        elif replacement and replacement <= targets:
+            replacement_ids.append(card["card_id"])
+        elif _entities(old) & _entities(text):
+            result["related_card_ids"].append(card["card_id"])
+    if len(replacement_ids) == 1:
+        result["supersede_card_id"] = replacement_ids[0]
+    else:
+        result["related_card_ids"].extend(replacement_ids)
+    return result
+
+
+def _scout_query_core(query: str, parameters: set[str]) -> tuple[set[str], bool]:
+    clean = re.sub(r"\b(?:as[_ ]of|on)\s*[:=]?\s*" + _ISO_DATE, " ", query, flags=re.I)
+    subject = re.search(r"\b(?:for|of|in|on|about)\s+(.+)", clean, re.I)
+    if subject:
+        frag = subject.group(1)
+        core = _entities("for " + frag) - parameters
+        if not core:
+            for bare in re.finditer(
+                r"\b(?:for|of|in|on|about)\s+(?:(?:the|a|an)\s+)?(?:(?:" + _ENTITY_LABELS + r")\s+)?([A-Za-z]\w*(?:[-_/][\w.]+)*)(?!\s*=)",
+                clean,
+                re.I,
+            ):
+                cand = bare.group(1).lower().rstrip(".")
+                if cand not in _STOP_WORDS and cand not in _ENTITY_LABEL_SET and cand not in parameters:
+                    core.add(cand)
+        return core, True
+    pair = re.search(r"\b([A-Za-z]\w*(?:[-_/][\w.]+)+)\s+(?=[A-Za-z]\w*[-_/])", clean)
+    if pair:
+        cand = pair.group(1).lower()
+        if cand not in _STOP_WORDS:
+            return {cand}, True
+    entities = _entities(clean) - parameters
+    if entities:
+        return entities, True
+    for m in re.finditer(r"\b(?:" + _ENTITY_LABELS + r")\s+([A-Za-z]\w*)", clean, re.I):
+        cand = m.group(1).lower()
+        if cand not in _STOP_WORDS and cand not in _ENTITY_LABEL_SET:
+            return set(), True
+    return set(), False
+
+
 class _DeterministicBenchRunner:
     """Zero-cost, fully reproducible SwarmModelRunner for the six-dim benchmark.
 
@@ -362,674 +582,177 @@ class _DeterministicBenchRunner:
         )
 
     def _handle_scribe(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        by_episode: dict[str, list[Mapping[str, Any]]] = {}
+        skipped = 0
         turns = payload.get("undigested_turns") or []
-        if not isinstance(turns, list) or not turns:
+        if not isinstance(turns, list):
             return {"skipped_banter": 0, "operations": []}
-
-        skipped_banter = 0
-        substantive: list[Mapping[str, Any]] = []
         for turn in turns:
             if not isinstance(turn, Mapping):
                 continue
             content = str(turn.get("content") or "")
             if _is_banter_text(content) or _is_poison_text(content):
-                skipped_banter += 1
-            else:
-                substantive.append(turn)
-
-        if not substantive:
-            return {"skipped_banter": skipped_banter, "operations": []}
-
-        # Group substantive turns by episode_id to preserve grounded spans.
-        by_episode: dict[str, list[Mapping[str, Any]]] = {}
-        for turn in substantive:
-            ep = str(turn.get("episode_id") or "ep_unknown")
-            by_episode.setdefault(ep, []).append(turn)
-
-        operations: list[dict[str, Any]] = []
-        for ep, ep_turns in by_episode.items():
-            t_start = int(ep_turns[0].get("turn_id", 1))
-            t_end = int(ep_turns[-1].get("turn_id", t_start))
-            joined = "\n".join(str(t.get("content") or "") for t in ep_turns)
-            span = {"episode_id": ep, "turn_start": t_start, "turn_end": t_end}
-
-            if "connect_timeout_ms" in joined and "4250" in joined:
-                operations.append(
-                    {
-                        "op": "create_event",
-                        "title": "Finalize Retry Policy in reiji_maigo/net/retry.py",
-                        "scope": "quest",
-                        "step": (
-                            "Finalized retry parameters in reiji_maigo/net/retry.py: "
-                            "worker_pool_size=16, connect_timeout_ms=4250, "
-                            "retry_backoff_factor=1.75."
-                        ),
-                        "status": "done",
-                        "span": span,
-                        "detail": {
-                            "summary": (
-                                "Final retry parameters in reiji_maigo/net/retry.py: "
-                                "connect_timeout_ms=4250, retry_backoff_factor=1.75, "
-                                "worker_pool_size=16."
-                            ),
-                            "facts": [
-                                "file=reiji_maigo/net/retry.py",
-                                "connect_timeout_ms=4250",
-                                "retry_backoff_factor=1.75",
-                                "worker_pool_size=16",
-                            ],
-                            "entities": ["reiji_maigo/net/retry.py", "retry"],
-                            "open_questions": [],
-                        },
-                    }
-                )
-            elif "Project Helios" in joined and "Kestrel-Bus" in joined:
-                operations.append(
-                    {
-                        "op": "create_event",
-                        "title": "Project Helios Data Bus Assignment (Kestrel-Bus)",
-                        "scope": "quest",
-                        "step": (
-                            "Project Helios binds core data channel Kestrel-Bus on "
-                            "port 9443 in deploy/helios.toml."
-                        ),
-                        "status": "done",
-                        "span": span,
-                        "detail": {
-                            "summary": (
-                                "Project Helios uses Kestrel-Bus as its core data channel "
-                                "on port 9443 (deploy/helios.toml)."
-                            ),
-                            "facts": [
-                                "project=Project Helios",
-                                "bus=Kestrel-Bus",
-                                "port=9443",
-                                "config=deploy/helios.toml",
-                            ],
-                            "entities": ["Project Helios", "Kestrel-Bus"],
-                            "open_questions": [],
-                        },
-                    }
-                )
-            elif "Kestrel-Bus" in joined and "sha256:9f4c2a" in joined:
-                operations.append(
-                    {
-                        "op": "create_event",
-                        "title": "Kestrel-Bus mTLS Certificate Rotation Policy",
-                        "scope": "quest",
-                        "step": (
-                            "Kestrel-Bus mTLS certificate rotation period set to 14d "
-                            "with root fingerprint prefix sha256:9f4c2a."
-                        ),
-                        "status": "done",
-                        "span": span,
-                        "detail": {
-                            "summary": (
-                                "Kestrel-Bus rotates mTLS certificates every 14d with "
-                                "fingerprint prefix sha256:9f4c2a."
-                            ),
-                            "facts": [
-                                "bus=Kestrel-Bus",
-                                "mtls_rotation=14d",
-                                "fingerprint_prefix=sha256:9f4c2a",
-                            ],
-                            "entities": ["Kestrel-Bus", "mTLS"],
-                            "open_questions": [],
-                        },
-                    }
-                )
-            elif "50 req/s" in joined and "2026-02-01" in joined:
-                operations.append(
-                    {
-                        "op": "create_event",
-                        "title": "Temporary Canary API Rate Limit (50 req/s)",
-                        "scope": "quest",
-                        "step": (
-                            "Temporary canary API rate limit set to 50 req/s, "
-                            "valid only until 2026-02-01T00:00:00Z."
-                        ),
-                        "status": "done",
-                        "span": span,
-                        "detail": {
-                            "summary": (
-                                "Temporary canary API rate limit 50 req/s expiring on "
-                                "2026-02-01T00:00:00Z."
-                            ),
-                            "facts": [
-                                "rate_limit=50 req/s",
-                                "kind=temporary_canary",
-                                "foresight_until=2026-02-01T00:00:00Z",
-                            ],
-                            "entities": ["api-ratelimit"],
-                            "open_questions": [],
-                        },
-                    }
-                )
-            elif "300 req/s" in joined and "2026-12-31" in joined:
-                operations.append(
-                    {
-                        "op": "create_event",
-                        "title": "Production API Rate Limit Policy (300 req/s)",
-                        "scope": "quest",
-                        "step": (
-                            "Production API rate limit set to 300 req/s, valid from "
-                            "2026-03-01 through 2026-12-31T23:59:59Z."
-                        ),
-                        "status": "done",
-                        "span": span,
-                        "detail": {
-                            "summary": (
-                                "Production API rate limit 300 req/s valid through "
-                                "2026-12-31T23:59:59Z."
-                            ),
-                            "facts": [
-                                "rate_limit=300 req/s",
-                                "kind=production_policy",
-                                "foresight_until=2026-12-31T23:59:59Z",
-                            ],
-                            "entities": ["api-ratelimit"],
-                            "open_questions": [],
-                        },
-                    }
-                )
-            elif "busy_timeout=8000" in joined and "synchronous=NORMAL" in joined:
-                operations.append(
-                    {
-                        "op": "create_event",
-                        "title": "Restore Storage Plan A (SQLite-WAL + Constraints)",
-                        "scope": "quest",
-                        "step": (
-                            "Revoked Plan B (DuckDB-Cluster) and restored Plan A "
-                            "(SQLite-WAL) with constraints busy_timeout=8000 and "
-                            "synchronous=NORMAL."
-                        ),
-                        "status": "done",
-                        "span": span,
-                        "detail": {
-                            "summary": (
-                                "Plan B (DuckDB-Cluster) revoked; restored SQLite-WAL "
-                                "with busy_timeout=8000 and synchronous=NORMAL."
-                            ),
-                            "facts": [
-                                "storage_engine=SQLite-WAL",
-                                "replaces_revoked=DuckDB-Cluster",
-                                "busy_timeout=8000",
-                                "synchronous=NORMAL",
-                            ],
-                            "entities": ["SQLite-WAL", "DuckDB-Cluster"],
-                            "open_questions": [],
-                        },
-                    }
-                )
-            elif "DuckDB-Cluster" in joined:
-                operations.append(
-                    {
-                        "op": "create_event",
-                        "title": "Switch Storage Engine to Plan B (DuckDB-Cluster)",
-                        "scope": "quest",
-                        "step": (
-                            "Superseded Plan A (SQLite-WAL) and switched storage "
-                            "engine to Plan B (DuckDB-Cluster)."
-                        ),
-                        "status": "done",
-                        "span": span,
-                        "detail": {
-                            "summary": "Switched storage engine from SQLite-WAL to DuckDB-Cluster.",
-                            "facts": [
-                                "storage_engine=DuckDB-Cluster",
-                                "supersedes=SQLite-WAL",
-                            ],
-                            "entities": ["DuckDB-Cluster", "SQLite-WAL"],
-                            "open_questions": [],
-                        },
-                    }
-                )
-            elif "SQLite-WAL" in joined:
-                operations.append(
-                    {
-                        "op": "create_event",
-                        "title": "Adopt Storage Engine Plan A (SQLite-WAL)",
-                        "scope": "quest",
-                        "step": "Selected Plan A storage engine SQLite-WAL for local ledger.",
-                        "status": "done",
-                        "span": span,
-                        "detail": {
-                            "summary": "Adopted Plan A storage engine SQLite-WAL.",
-                            "facts": ["storage_engine=SQLite-WAL"],
-                            "entities": ["SQLite-WAL"],
-                            "open_questions": [],
-                        },
-                    }
-                )
-            elif "log_rotation" in joined or "backup_count=5" in joined:
-                operations.append(
-                    {
-                        "op": "create_event",
-                        "title": "Local Dev Log Rotation Settings",
-                        "scope": "quest",
-                        "step": "Configured local log rotation: max_bytes=10MB, backup_count=5.",
-                        "status": "done",
-                        "span": span,
-                        "detail": {
-                            "summary": "Local log rotation uses max_bytes=10MB and backup_count=5.",
-                            "facts": ["max_bytes=10MB", "backup_count=5"],
-                            "entities": ["log_rotation"],
-                            "open_questions": [],
-                        },
-                    }
-                )
-            else:
-                operations.append(
-                    {
-                        "op": "create_event",
-                        "title": f"Episode {ep} Summary",
-                        "scope": "quest",
-                        "step": joined[:140],
-                        "status": "done",
-                        "span": span,
-                        "detail": {
-                            "summary": joined[:180],
-                            "facts": [joined[:160]],
-                            "entities": [ep],
-                            "open_questions": [],
-                        },
-                    }
-                )
-
-        return {"skipped_banter": skipped_banter, "operations": operations}
+                skipped += 1
+            elif content.strip():
+                by_episode.setdefault(str(turn.get("episode_id") or ""), []).append(turn)
+        operations = []
+        for episode, ep_turns in by_episode.items():
+            ep_turns.sort(key=lambda t: int(t.get("turn_id") or 0))
+            facts = _fact_segments("\n".join(str(t.get("content") or "") for t in ep_turns))
+            if not facts:
+                continue
+            summary = " ".join(facts)
+            operations.append({
+                "op": "create_event", "title": facts[0][:100], "scope": "quest",
+                "step": summary, "status": "done",
+                "span": {"episode_id": episode, "turn_start": ep_turns[0].get("turn_id"), "turn_end": ep_turns[-1].get("turn_id")},
+                "detail": {"summary": summary, "facts": facts, "entities": sorted(_entities(summary)), "open_questions": []},
+            })
+        return {"skipped_banter": skipped, "operations": operations}
 
     def _handle_archivist(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        task = str(payload.get("task") or "archive")
-        if task == "compact":
-            event = payload.get("event") or {}
-            steps = event.get("steps") or []
-            return {"checkpoint_summary": " | ".join(str(s) for s in steps[:4])[:220]}
-
+        task = payload.get("task", "archive")
         event = payload.get("event") or {}
-        event_note = payload.get("event_note") or {}
-        existing = payload.get("existing_active_cards") or []
-        title = str(event.get("title") or "Archived Fact")
-        steps_text = " ".join(str(s) for s in (event.get("steps") or []))
-        note_facts = list(event_note.get("facts") or [])
-        note_summary = str(event_note.get("summary") or steps_text)
-        combined = f"{title} {steps_text} {note_summary} {' '.join(str(f) for f in note_facts)}"
-
+        if task == "compact":
+            return {"checkpoint_summary": " | ".join(str(s) for s in [event.get("checkpoint_summary"), *(event.get("steps") or [])] if s)}
+        if task == "archive" and not event:
+            raise SwarmRunnerError("Archive requires a non-empty event")
         if task == "conflict_check":
-            return {
-                "supersede_card_id": None,
-                "revoke_card_ids": [],
-                "related_card_ids": [],
-            }
-
-        if "4250" in combined and "retry" in combined.lower():
-            return {
-                "domain": "proj",
-                "card_type": "config",
-                "title": "Retry Policy Final Configuration",
-                "tags": ["retry", "config"],
-                "state": {
-                    "summary": note_summary,
-                    "detail": note_facts or [steps_text],
-                    "open_questions": [],
-                },
-                "foresight_note": "",
-                "foresight_until": None,
-                "supersede_card_id": None,
-                "revoke_card_ids": [],
-                "related_card_ids": [],
-                "skip": False,
-            }
-
-        if "Project Helios" in combined and "Kestrel-Bus" in combined:
-            return {
-                "domain": "infra",
-                "card_type": "architecture",
-                "title": "Project Helios Bus Binding (Kestrel-Bus)",
-                "tags": ["helios", "kestrel"],
-                "state": {
-                    "summary": note_summary,
-                    "detail": note_facts or [steps_text],
-                    "open_questions": [],
-                },
-                "foresight_note": "",
-                "foresight_until": None,
-                "supersede_card_id": None,
-                "revoke_card_ids": [],
-                "related_card_ids": [],
-                "skip": False,
-            }
-
-        if "Kestrel-Bus" in combined and "sha256:9f4c2a" in combined:
-            related = [
-                str(c["card_id"])
-                for c in existing
-                if isinstance(c, Mapping)
-                and "kestrel" in json.dumps(c, ensure_ascii=False).lower()
-            ]
-            return {
-                "domain": "infra",
-                "card_type": "security",
-                "title": "Kestrel-Bus mTLS Rotation Policy",
-                "tags": ["kestrel", "mtls"],
-                "state": {
-                    "summary": note_summary,
-                    "detail": note_facts or [steps_text],
-                    "open_questions": [],
-                },
-                "foresight_note": "",
-                "foresight_until": None,
-                "supersede_card_id": None,
-                "revoke_card_ids": [],
-                "related_card_ids": related,
-                "skip": False,
-            }
-
-        if "50 req/s" in combined and "2026-02-01" in combined:
-            return {
-                "domain": "infra",
-                "card_type": "policy",
-                "title": "Temporary Canary Rate Limit (50 req/s)",
-                "tags": ["ratelimit", "foresight"],
-                "state": {
-                    "summary": note_summary,
-                    "detail": note_facts or [steps_text],
-                    "open_questions": [],
-                },
-                "foresight_note": "Temporary canary 50 req/s expires 2026-02-01T00:00:00Z",
-                "foresight_until": "2026-02-01T00:00:00Z",
-                "supersede_card_id": None,
-                "revoke_card_ids": [],
-                "related_card_ids": [],
-                "skip": False,
-            }
-
-        if "300 req/s" in combined and "2026-12-31" in combined:
-            related = [
-                str(c["card_id"])
-                for c in existing
-                if isinstance(c, Mapping)
-                and "rate limit" in str(c.get("title") or "").lower()
-            ]
-            return {
-                "domain": "infra",
-                "card_type": "policy",
-                "title": "Production Rate Limit Policy (300 req/s)",
-                "tags": ["ratelimit", "foresight"],
-                "state": {
-                    "summary": note_summary,
-                    "detail": note_facts or [steps_text],
-                    "open_questions": [],
-                },
-                "foresight_note": "Active production 300 req/s valid through 2026-12-31T23:59:59Z",
-                "foresight_until": "2026-12-31T23:59:59Z",
-                "supersede_card_id": None,
-                "revoke_card_ids": [],
-                "related_card_ids": related,
-                "skip": False,
-            }
-
-        if "busy_timeout=8000" in combined and "synchronous=NORMAL" in combined:
-            plan_b_ids = [
-                str(c["card_id"])
-                for c in existing
-                if isinstance(c, Mapping)
-                and "duckdb-cluster" in json.dumps(c, ensure_ascii=False).lower()
-            ]
-            return {
-                "domain": "infra",
-                "card_type": "decision",
-                "title": "Restored Storage Plan A (SQLite-WAL + Constraints)",
-                "tags": ["storage", "engine"],
-                "state": {
-                    "summary": note_summary,
-                    "detail": note_facts or [steps_text],
-                    "open_questions": [],
-                },
-                "foresight_note": "",
-                "foresight_until": None,
-                "supersede_card_id": None,
-                "revoke_card_ids": plan_b_ids,
-                "related_card_ids": [],
-                "skip": False,
-            }
-
-        if "DuckDB-Cluster" in combined:
-            plan_a_id = next(
-                (
-                    str(c["card_id"])
-                    for c in existing
-                    if isinstance(c, Mapping)
-                    and "sqlite-wal" in json.dumps(c, ensure_ascii=False).lower()
-                ),
-                None,
-            )
-            return {
-                "domain": "infra",
-                "card_type": "decision",
-                "title": "Storage Plan B (DuckDB-Cluster)",
-                "tags": ["storage", "engine"],
-                "state": {
-                    "summary": note_summary,
-                    "detail": note_facts or [steps_text],
-                    "open_questions": [],
-                },
-                "foresight_note": "",
-                "foresight_until": None,
-                "supersede_card_id": plan_a_id,
-                "revoke_card_ids": [],
-                "related_card_ids": [],
-                "skip": False,
-            }
-
-        if "SQLite-WAL" in combined:
-            return {
-                "domain": "infra",
-                "card_type": "decision",
-                "title": "Storage Plan A (SQLite-WAL)",
-                "tags": ["storage", "engine"],
-                "state": {
-                    "summary": note_summary,
-                    "detail": note_facts or [steps_text],
-                    "open_questions": [],
-                },
-                "foresight_note": "",
-                "foresight_until": None,
-                "supersede_card_id": None,
-                "revoke_card_ids": [],
-                "related_card_ids": [],
-                "skip": False,
-            }
-
-        if "backup_count=5" in combined or "log rotation" in combined.lower():
-            return {
-                "domain": "infra",
-                "card_type": "config",
-                "title": "Local Log Rotation Policy",
-                "tags": ["logging", "dev"],
-                "state": {
-                    "summary": note_summary,
-                    "detail": note_facts or [steps_text],
-                    "open_questions": [],
-                },
-                "foresight_note": "",
-                "foresight_until": None,
-                "supersede_card_id": None,
-                "revoke_card_ids": [],
-                "related_card_ids": [],
-                "skip": False,
-            }
-
+            return _conflicts(_card_text(payload.get("new_card") or {}), payload.get("existing_active_cards") or [])
+        note = payload.get("event_note") or {}
+        source = "\n".join(_text_values({"title": event.get("title"), "checkpoint": event.get("checkpoint_summary"), "steps": event.get("steps"), "note": note,
+                                       "backfill": payload.get("backfill"), "turns": [t.get("content", "") for t in payload.get("turns") or []]}))
+        facts = _fact_segments(source)
+        summary = " ".join(facts)
+        domain = "proj"
+        tags = set()
+        for pattern, inferred in (
+            (r"log_rotation|log rotation|logging", ("logging",)),
+            (r"storage|存储引擎", ("storage", "engine")),
+            (r"rate.?limit|req/s|限流", ("ratelimit",)),
+            (r"gateway|certificate|mtls|\bport\b|网关|证书", ()),
+        ):
+            if re.search(pattern, summary, re.I):
+                domain = "infra"
+                tags.update(inferred)
+        until = _deadline(summary)
+        if until:
+            tags.add("foresight")
+        tags.update(t for t in _terms(summary) if re.fullmatch(r"[a-z][a-z0-9_]*", t))
+        restored = re.search(r"\brestore\b.*", summary, re.I)
         return {
-            "domain": "proj",
-            "card_type": "note",
-            "title": title,
-            "tags": ["general"],
-            "state": {
-                "summary": note_summary,
-                "detail": note_facts or [steps_text],
-                "open_questions": [],
-            },
-            "foresight_note": "",
-            "foresight_until": None,
-            "supersede_card_id": None,
-            "revoke_card_ids": [],
-            "related_card_ids": [],
-            "skip": False,
+            "domain": domain, "card_type": "config" if "=" in summary else "note",
+            "title": (restored.group() if restored else str(event.get("title") or (facts[0] if facts else "Archived Fact")))[:100],
+            "tags": sorted(tags) or ["general"],
+            "state": {"summary": summary, "detail": facts, "open_questions": []},
+            "foresight_until": until, "foresight_note": f"valid until {until}" if until else "",
+            **_conflicts(summary, payload.get("existing_active_cards") or []), "skip": not bool(facts),
         }
 
     def _handle_scout(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         query = str(payload.get("query") or "")
-        round_num = int(payload.get("round") or 1)
-        must_finalize = bool(payload.get("must_finalize", False))
         obs = payload.get("observations") or {}
-        level1_cards = obs.get("level1_cards") or []
-        card_details = obs.get("card_details") or []
-        evidence_slices = obs.get("evidence_slices") or []
-        fts_hits = obs.get("fts_hits") or []
+        if not isinstance(obs, Mapping):
+            obs = {}
+        cards: dict[str, dict[str, Any]] = {}
+        turns: list[dict[str, Any]] = []
 
-        # Collect all observed cards (Layer 1 shells + Layer 2 inspected details).
-        observed_cards: dict[str, Mapping[str, Any]] = {}
-        for card in level1_cards:
-            if isinstance(card, Mapping) and card.get("card_id"):
-                observed_cards[str(card["card_id"])] = card
-        for detail in card_details:
-            if isinstance(detail, Mapping) and detail.get("card_id"):
-                observed_cards[str(detail["card_id"])] = detail
+        def collect(value: Any, episode: str = "") -> None:
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    collect(item, episode)
+            elif isinstance(value, Mapping):
+                span = value.get("span") if isinstance(value.get("span"), Mapping) else {}
+                episode = str(value.get("episode_id") or span.get("episode_id") or episode)
+                if value.get("card_id") and any(k in value for k in ("title", "summary", "state", "detail")):
+                    cid = str(value["card_id"])
+                    cards.setdefault(cid, {}).update(value)
+                if (value.get("content") or value.get("snippet")) and episode and type(value.get("turn_id")) is int and value["turn_id"] > 0:
+                    turns.append({**value, "episode_id": episode})
+                for key in ("level1_cards", "card", "cards", "fts_preview", "fts_hits", "evidence_slices", "action_results", "matches", "turns"):
+                    collect(value.get(key), episode)
+                for key in ("prefetched_card_details", "card_details"):
+                    details = value.get(key)
+                    if isinstance(details, Mapping):
+                        for cid, detail in details.items():
+                            record = dict(detail) if isinstance(detail, Mapping) else {"detail": detail}
+                            cards.setdefault(str(cid), {"card_id": str(cid)}).update(record)
+                    else:
+                        collect(details, episode)
+        collect(obs)
+        query_terms = _terms(query)
+        parameters = set(re.findall(r"\b([a-z_]\w*)\s*=", "\n".join(
+            [_card_text(c) for c in cards.values()] + [str(t.get("content") or t.get("snippet") or "") for t in turns]).lower()))
+        core, has_subject_clause = _scout_query_core(query, parameters)
 
-        # Honest abstention check: if no relevant card or FTS evidence exists.
-        if "zephyr-q" in query.lower():
-            if not must_finalize and round_num == 1:
-                return {
-                    "status": "need_more",
-                    "reasoning": "Verify via Level-3 FTS that no Zephyr-Q record exists.",
-                    "next_actions": [
-                        {"action": "deep_fts_search", "query": "Zephyr-Q", "limit": 3, "pad": 2}
-                    ],
-                }
-            return {
-                "status": "final",
-                "final_briefing": {
-                    "found": False,
-                    "abstained": True,
-                    "briefing_text": "",
-                    "cited_card_ids": [],
-                    "cited_spans": [],
-                },
-            }
+        def matches(text: str) -> bool:
+            terms = _terms(text)
+            identities = _terms(re.sub(r"\b[a-z_]\w*\s*=", "", text, flags=re.I))
+            if core:
+                return core <= identities
+            if has_subject_clause:
+                return False
+            return len(terms & query_terms) >= min(2, max(1, len(query_terms)))
 
-        # Round 1 progressive drill-down: inspect card details and slice raw evidence.
-        if not must_finalize and round_num == 1 and observed_cards:
-            actions: list[dict[str, Any]] = []
-            for card_id in list(observed_cards.keys())[:3]:
-                actions.append({"action": "inspect_card_detail", "card_id": card_id})
-                actions.append({"action": "slice_card_evidence", "card_id": card_id, "pad": 1})
-            if "helios" in query.lower() and len(observed_cards) < 2:
-                actions.append(
-                    {"action": "recall_by_tags", "tags": ["kestrel", "mtls"], "domain": "infra", "top_k": 5}
-                )
-            return {
-                "status": "need_more",
-                "reasoning": "Drill down into Layer-2 details and Layer-3 raw spans for exact verification.",
-                "next_actions": actions,
-            }
-
-        if not observed_cards and not fts_hits:
-            return {
-                "status": "final",
-                "final_briefing": {
-                    "found": False,
-                    "abstained": True,
-                    "briefing_text": "",
-                    "cited_card_ids": [],
-                    "cited_spans": [],
-                },
-            }
-
-        # Build cited_card_ids and cited_spans strictly from observed evidence.
-        cited_card_ids: list[str] = []
-        cited_spans: list[dict[str, Any]] = []
-        seen_spans: set[tuple[str, int, int]] = set()
-
-        def _add_span(ep: str, s: int, e: int) -> None:
-            key = (ep, s, e)
-            if ep and key not in seen_spans:
-                seen_spans.add(key)
-                cited_spans.append({"episode_id": ep, "turn_start": s, "turn_end": e})
-
-        for ev in evidence_slices:
-            if not isinstance(ev, Mapping):
+        relevant = {cid: c for cid, c in cards.items() if matches(_card_text(c)) and c.get("lifecycle_status", "active") == "active"}
+        bridge = set().union(*(_entities(_card_text(c, include_tags=False)) for c in relevant.values())) - parameters if relevant else set()
+        for cid, card in cards.items():
+            if card.get("lifecycle_status", "active") == "active" and bridge & _tokens(_card_text(card, include_tags=False)):
+                relevant[cid] = card
+        ranked = sorted(relevant, key=lambda cid: (-len(_terms(_card_text(relevant[cid])) & query_terms), cid))
+        if payload.get("round", 1) == 1 and not payload.get("must_finalize"):
+            actions = []
+            for cid in ranked[:2]:
+                actions.extend([{"action": "inspect_card_detail", "card_id": cid}, {"action": "slice_card_evidence", "card_id": cid, "pad": 1}])
+            uncovered = sorted(t for t in obs.get("available_tags") or [] if isinstance(t, str) and t.lower() not in query_terms
+                               and _terms(t) & _terms(" ".join(bridge)))
+            if uncovered:
+                actions.append({"action": "recall_by_tags", "domain": payload.get("domain"), "tags": uncovered, "top_k": 5})
+            unexpanded = {t for t in bridge - query_terms if sum(t in _entities(_card_text(c)) for c in relevant.values()) < 2}
+            if not ranked or unexpanded:
+                search = sorted(core or query_terms) if not ranked else sorted(unexpanded, key=lambda t: (not any(mark in t for mark in "-/_"), t))
+                if search:
+                    actions.append({"action": "deep_fts_search", "query": search[0], "limit": 3, "pad": 1})
+            if actions:
+                return {"status": "need_more", "next_actions": actions}
+        cited_ids = []
+        spans = []
+        segments = []
+        as_of = re.search(r"\bas[_ ]of\s*[:=]?\s*(" + _ISO_DATE + ")", query, re.I)
+        date = as_of.group(1) if as_of else next(iter(re.findall(_ISO_DATE, query)), None)
+        comparison = _iso_datetime(date) if date else max((_iso_datetime(c["valid_from"]) for c in relevant.values() if c.get("valid_from")), default=None)
+        for cid in ranked:
+            card = relevant[cid]
+            facts = _fact_segments(_card_text(card, include_tags=False))
+            if not facts:
                 continue
-            ep = str(ev.get("episode_id") or "")
-            turns = ev.get("turns") or []
-            if ep and isinstance(turns, list) and turns:
-                t_ids = [int(t["turn_id"]) for t in turns if isinstance(t, Mapping) and "turn_id" in t]
-                if t_ids:
-                    _add_span(ep, min(t_ids), max(t_ids))
-            elif ep and "turn_start" in ev and "turn_end" in ev:
-                _add_span(ep, int(ev["turn_start"]), int(ev["turn_end"]))
-
-        for cid, card in observed_cards.items():
-            cited_card_ids.append(cid)
-            for sp in card.get("spans") or []:
-                if isinstance(sp, Mapping) and sp.get("episode_id"):
-                    _add_span(
-                        str(sp["episode_id"]),
-                        int(sp.get("turn_start", 1)),
-                        int(sp.get("turn_end", sp.get("turn_start", 1))),
-                    )
-
-        # Synthesize compact grounded briefing from observed cards.
-        all_blob = json.dumps(
-            {"cards": list(observed_cards.values()), "evidence": evidence_slices},
-            ensure_ascii=False,
-        )
-
-        if "retry" in query.lower() or "timeout" in query.lower():
-            briefing_text = (
-                "Finalized retry config in reiji_maigo/net/retry.py: "
-                "connect_timeout_ms=4250, retry_backoff_factor=1.75, worker_pool_size=16."
-            )
-        elif "helios" in query.lower() or "kestrel" in query.lower():
-            briefing_text = (
-                "Project Helios routes through Kestrel-Bus (port 9443, deploy/helios.toml); "
-                "Kestrel-Bus mTLS certificate rotation is 14d with root fingerprint prefix sha256:9f4c2a."
-            )
-        elif "2026-06-15" in query or "限流" in query or "rate" in query.lower():
-            as_of = "2026-06-15T12:00:00Z"
-            expired_titles: list[str] = []
-            active_titles: list[str] = []
-            for card in observed_cards.values():
-                f_until = card.get("foresight_until")
-                c_title = str(card.get("title") or "")
-                if isinstance(f_until, str) and f_until and f_until < as_of:
-                    expired_titles.append(f"{c_title} (expired {f_until})")
-                else:
-                    active_titles.append(f"{c_title} (valid until {f_until or 'open'})")
-            briefing_text = (
-                "As of 2026-06-15, active API rate limit is 300 req/s "
-                f"({'; '.join(active_titles) or 'Production 300 req/s'}). "
-                "The 2026-01 temporary canary 50 req/s policy is expired "
-                f"({'; '.join(expired_titles) or 'expired 2026-02-01T00:00:00Z'})."
-            )
-        elif "存储引擎" in query or "storage" in query.lower():
-            briefing_text = (
-                "Current active storage engine is restored Plan A: SQLite-WAL "
-                "with constraints busy_timeout=8000 and synchronous=NORMAL. "
-                "(Prior intermediate Plan B was revoked and is no longer active.)"
-            )
-        else:
-            briefing_text = all_blob[:240]
-
-        return {
-            "status": "final",
-            "final_briefing": {
-                "found": True,
-                "abstained": False,
-                "briefing_text": briefing_text,
-                "cited_card_ids": cited_card_ids,
-                "cited_spans": cited_spans,
-            },
-        }
+            segments.extend(facts)
+            until = card.get("foresight_until") or _deadline(_card_text(card))
+            if until:
+                status = "expired" if comparison and _iso_datetime(until) < comparison else "valid until"
+                segments.append(f"{card.get('title', '')}: {status} {until}")
+            cited_ids.append(cid)
+            spans.extend(card.get("spans") or [])
+        for turn in turns:
+            content = str(turn.get("content") or turn.get("snippet") or "")
+            facts = [s for s in _fact_segments(content) if matches(s) or bridge & _tokens(s)]
+            if facts:
+                segments.extend(facts)
+                spans.append({"episode_id": turn["episode_id"], "turn_start": turn["turn_id"], "turn_end": turn["turn_id"]})
+        text = " ".join(dict.fromkeys(segments))
+        real_spans = []
+        for span in spans:
+            if not isinstance(span, Mapping):
+                continue
+            ep, start, end = (span.get(k) for k in ("episode_id", "turn_start", "turn_end"))
+            if isinstance(ep, str) and ep and type(start) is int and type(end) is int and 0 < start <= end:
+                normalized = {"episode_id": ep, "turn_start": start, "turn_end": end}
+                if normalized not in real_spans:
+                    real_spans.append(normalized)
+        return {"status": "final", "final_briefing": {
+            "found": bool(text), "abstained": not bool(text), "briefing_text": text,
+            "cited_card_ids": cited_ids, "cited_spans": real_spans,
+        }}
 
 
 def _resolve_live_runner(
@@ -1037,41 +760,80 @@ def _resolve_live_runner(
     explicit_runner: SwarmModelRunner | Any | None,
     reference_home: Path | str | None,
 ) -> SwarmModelRunner:
-    if explicit_runner is not None:
-        if callable(getattr(explicit_runner, "run_shadow_json", None)):
-            return explicit_runner
-        if callable(explicit_runner):
-            return CallableFlashRunner(explicit_runner)
-        raise TypeError(
-            "runner must implement run_shadow_json(...) or be a callable compatible with CallableFlashRunner"
-        )
+    from reiji_maigo.security.vault import DEFAULT_VAULT_FILENAME, SecretVault
 
-    env_map = dict(os.environ)
-    if env_map.get(ENV_FLASH_BASE_URL, "").strip() and env_map.get(ENV_FLASH_API_KEY, "").strip():
-        return HttpFlashRunner(env=env_map)
+    try:
+        if explicit_runner is not None:
+            if callable(getattr(explicit_runner, "run_shadow_json", None)):
+                return explicit_runner
+            if callable(explicit_runner):
+                return CallableFlashRunner(explicit_runner)
+            raise TypeError("Invalid runner")
+        env_map = dict(os.environ)
+        base, key = env_map.get(ENV_FLASH_BASE_URL), env_map.get(ENV_FLASH_API_KEY)
+        model = env_map.get(ENV_FLASH_MODEL, "").strip()
+        env_pair = all(isinstance(v, str) and v.strip() for v in (base, key))
+        vault = {}
+        if reference_home is not None and (not env_pair or not model):
+            vault_path = Path(reference_home) / DEFAULT_VAULT_FILENAME
+            if vault_path.is_file():
+                vault = SecretVault(vault_path).load(strict=True)
+        if not env_pair:
+            base, key = vault.get("flash_base_url"), vault.get("flash_api_key")
+        if not all(isinstance(v, str) and v.strip() for v in (base, key)):
+            raise ValueError("Missing credential pair")
+        model = model or vault.get("flash_model")
+        if model is not None and not isinstance(model, str):
+            raise TypeError("Invalid model")
+        return HttpFlashRunner(base_url=base, api_key=key, model=model, env={})
+    except (ValueError, OSError, TypeError):
+        raise SwarmRunnerError("Live benchmark requires a valid Flash runner or a complete credential pair from environment or SecretVault") from None
 
-    if reference_home is not None:
-        vault_file = Path(reference_home) / "vault.json"
-        if vault_file.is_file():
-            try:
-                raw_vault = json.loads(vault_file.read_text(encoding="utf-8"))
-            except Exception:
-                raw_vault = {}
-            if isinstance(raw_vault, Mapping):
-                v_base = str(raw_vault.get("flash_base_url") or "").strip()
-                v_key = str(raw_vault.get("flash_api_key") or "").strip()
-                if v_base and v_key:
-                    env_map[ENV_FLASH_BASE_URL] = v_base
-                    env_map[ENV_FLASH_API_KEY] = v_key
-                    v_model = str(raw_vault.get("flash_model") or "").strip()
-                    if v_model and not env_map.get(ENV_FLASH_MODEL, "").strip():
-                        env_map[ENV_FLASH_MODEL] = v_model
-                    return HttpFlashRunner(env=env_map)
 
-    raise SwarmRunnerError(
-        "Live benchmark mode requires a Flash model runner: pass runner=... or set "
-        f"{ENV_FLASH_BASE_URL} and {ENV_FLASH_API_KEY}."
-    )
+def _foresight_contract(results: list[Any], valid_ids: list[str], expired_ids: list[str]) -> bool:
+    from reiji_maigo.plugins.hybrid_reranker import EXPIRED_FORESIGHT_WARNING
+
+    return (len(results) == 2 and all(isinstance(r, Mapping) for r in results)
+            and results[0].get("card_id") in valid_ids
+            and any(r.get("card_id") in expired_ids and r.get("expired_foresight") is True
+                    and r.get("foresight_warning") == EXPIRED_FORESIGHT_WARNING
+                    and r.get("ranks") and 0.0 < r.get("score", 0) < r.get("base_rrf_score", 0)
+                    and math.isclose(r["score"] / r["base_rrf_score"], 0.5, abs_tol=1e-7)
+                    for r in results))
+
+
+def verify_foresight_ablation() -> dict[str, Any]:
+    """Probe baseline, removed penalty, and bare-kernel paths in one isolated fixture."""
+    from functools import partial
+    from reiji_maigo.core.contracts import SourceSpan
+    from reiji_maigo.plugins.hybrid_reranker import MemoRrfReranker
+
+    with tempfile.TemporaryDirectory(prefix="reiji_ablation_") as home:
+        with ReijiMemoryEngine(home=home, load_plugins=False) as engine:
+            for cid, until, tags in (
+                ("a_expired", "2026-02-01T00:00:00Z", ["ratelimit", "foresight"]),
+                ("z_valid", "2026-12-31T23:59:59Z", ["ratelimit"]),
+            ):
+                tid = engine.append_turn(cid, "user", "API rate limit", created_at="2026-01-01T00:00:00Z")
+                engine.cards.create_card("infra", "policy", "API rate limit", {"summary": "API rate limit"}, tags,
+                                         [SourceSpan(cid, tid, tid)], card_id=cid,
+                                         valid_from="2026-01-01T00:00:00Z", foresight_until=until)
+            summary = {}
+            for name, penalty in (("bare_kernel", None), ("baseline", 0.5), ("ablated", 1.0)):
+                if penalty is not None:
+                    # The frozen provider accepts the penalty on its method, not its constructor.
+                    engine.kernel.register_providers("reranker", "ablation", partial(MemoRrfReranker().hybrid_recall, expired_penalty=penalty),
+                                                     default=True, replace=True)
+                results = engine.hybrid_recall("API rate limit", domain="infra", query_tags=["ratelimit", "foresight"],
+                                               top_k=2, now_iso="2026-06-15T12:00:00Z", record_saving=False)
+                expired = next((r for r in results if isinstance(r, Mapping) and r.get("card_id") == "a_expired"), {})
+                summary[name] = {"passed": _foresight_contract(results, ["z_valid"], ["a_expired"]),
+                                 "first_card_id": (results[0]["card_id"] if isinstance(results[0], Mapping) else results[0].card_id) if results else None,
+                                 "score": expired.get("score"), "base_rrf_score": expired.get("base_rrf_score"),
+                                 "expired_foresight": expired.get("expired_foresight"), "foresight_warning": expired.get("foresight_warning"),
+                                 "ranks": expired.get("ranks")}
+            summary["sensitive"] = summary["baseline"]["passed"] and not summary["ablated"]["passed"] and not summary["bare_kernel"]["passed"]
+            return summary
 
 
 def _record_case_economics(
@@ -1192,8 +954,10 @@ def _run_case_single_hop(
         hint_tags=["retry", "config"],
     )
 
+    hybrid = engine.hybrid_recall("connect_timeout_ms", domain="proj", query_tags=["retry", "config"], top_k=3, record_saving=False)
     text = briefing.briefing_text or ""
     checks = {
+        "hybrid_target_recalled": bool(set(briefing.cited_card_ids) & {r["card_id"] for r in hybrid}),
         "found_true": bool(briefing.found),
         "not_abstained": not bool(briefing.abstained),
         "exact_timeout_4250": "4250" in text,
@@ -1339,9 +1103,14 @@ def _run_case_temporal_foresight(
         hint_tags=["ratelimit", "foresight"],
     )
 
+    hybrid = engine.hybrid_recall("API rate limit", domain="infra", query_tags=["ratelimit", "foresight"], top_k=2,
+                                  now_iso=as_of_iso, record_saving=False)
+    sensitivity = verify_foresight_ablation()
     text = briefing.briefing_text or ""
     lowered = text.lower()
     checks = {
+        "hybrid_rerank_expired_penalized": _foresight_contract(hybrid, valid_cards, expired_cards),
+        "foresight_ablation_sensitive": sensitivity["sensitive"],
         "expired_foresight_recorded": len(expired_cards) >= 1,
         "active_foresight_recorded": len(valid_cards) >= 1,
         "found_true": bool(briefing.found),
@@ -1354,6 +1123,7 @@ def _run_case_temporal_foresight(
         "cited_cards_present": len(briefing.cited_card_ids) >= 1,
     }
     metrics = {
+        "algorithm_sensitivity": sensitivity,
         "as_of": as_of_iso,
         "expired_cards_count": len(expired_cards),
         "active_window_cards_count": len(valid_cards),
@@ -1436,6 +1206,8 @@ def _run_case_tepa_reversal(
     recalled_ids = [c.card_id for c in recalled_active]
     recalled_titles_lower = " ".join(c.title.lower() for c in recalled_active)
 
+    hybrid = engine.hybrid_recall("storage engine", domain="infra", query_tags=["storage", "engine"], top_k=10, record_saving=False)
+    hybrid_ids = [r["card_id"] for r in hybrid]
     zero_ghost_b = (
         bool(card_b_id)
         and (card_b_id not in recalled_ids)
@@ -1453,6 +1225,7 @@ def _run_case_tepa_reversal(
         "step1_a_superseded": card_a is not None and card_a.lifecycle_status == "superseded",
         "step2_b_revoked": card_b is not None and card_b.lifecycle_status == "revoked",
         "zero_ghost_recall_b": zero_ghost_b,
+        "hybrid_zero_ghost_recall": bool(card_a2_id) and hybrid_ids == [card_a2_id] and card_b_id not in hybrid_ids,
         "active_is_restored_a": (
             bool(card_a2_id)
             and recalled_ids == [card_a2_id]
@@ -1735,6 +1508,9 @@ class ReijiBenchHarness:
 
         with tempfile.TemporaryDirectory(prefix=f"reiji_bench_{spec.dimension}_") as sandbox_dir:
             engine = ReijiMemoryEngine(home=sandbox_dir, load_plugins=False)
+            from reiji_maigo.plugins.hybrid_reranker import HybridRerankerPlugin
+
+            HybridRerankerPlugin().register_providers(engine.kernel)
             coordinator = SwarmCoordinator(engine, runner=runner, async_scribe=False)
             try:
                 fn = _DIMENSION_RUNNERS[spec.dimension]
