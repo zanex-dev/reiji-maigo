@@ -145,7 +145,7 @@ class TestRound4CursorLock(unittest.TestCase):
             tx = root / "tx"
             tx.mkdir(parents=True, exist_ok=True)
             tinit = tx / "init.jsonl"
-            tinit.write_text("", encoding="utf-8")
+            tinit.write_text(_make_user_line("预热初始化"), encoding="utf-8")
             ta = tx / "ra.jsonl"
             tb = tx / "rb.jsonl"
             ta.write_text(_make_user_line("下次部署前先核对迁移脚本"), encoding="utf-8")
