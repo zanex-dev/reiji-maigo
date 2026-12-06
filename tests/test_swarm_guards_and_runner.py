@@ -10,6 +10,7 @@ import unittest
 import urllib.error
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from reiji_maigo import SourceSpan
 from reiji_maigo.engine import ReijiMemoryEngine
@@ -39,8 +40,10 @@ class _FakeHTTPResponse:
     def __init__(self, payload: dict[str, Any]) -> None:
         self._raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
-    def read(self) -> bytes:
-        return self._raw
+    def read(self, size: int = -1) -> bytes:
+        return self._raw[:size] if size >= 0 else self._raw
+
+    headers: dict[str, str] = {}
 
     def __enter__(self) -> _FakeHTTPResponse:
         return self
@@ -50,6 +53,47 @@ class _FakeHTTPResponse:
 
 
 class TestSwarmRunner(unittest.TestCase):
+    def test_response_limit_prefix_and_error_body_cleanup(self) -> None:
+        args = dict(role="scribe", locked_system_prefix="locked", user_payload="x")
+        for invalid in (True, 0, -1, 1.5, "8"):
+            with self.subTest(limit=invalid), self.assertRaises(ValueError):
+                HttpFlashRunner(max_response_bytes=invalid)
+        resp = _FakeHTTPResponse({"choices": [{"message": {"content": "{}"}}]})
+        runner = HttpFlashRunner(base_url="https://example.invalid", opener=lambda *a, **k: resp,
+                                 max_response_bytes=len(resp._raw))
+        self.assertEqual(runner.run_shadow_json(**args).data, {})
+        runner.max_response_bytes -= 1
+        with mock.patch.object(resp, "read", wraps=resp.read) as read:
+            with self.assertRaisesRegex(SwarmRunnerError, "response.*limit"):
+                runner.run_shadow_json(**args)
+            read.assert_called_once_with(runner.max_response_bytes + 1)
+        runner.max_response_bytes += 1
+        for digest in (compute_prefix_sha256("locked"), "wrong", ""):
+            resp.headers = {"X-Reiji-Prefix-SHA256": digest}
+            if digest == compute_prefix_sha256("locked"):
+                self.assertEqual(runner.run_shadow_json(**args).data, {})
+            else:
+                with self.assertRaisesRegex(SwarmRunnerError, "prefix"):
+                    runner.run_shadow_json(**args)
+        for limit, read_error in ((16, None), (8192, OSError("broken read"))):
+            runner.max_response_bytes = limit
+            body = io.BytesIO(b"overloaded" * 1000)
+            error = urllib.error.HTTPError("https://example.invalid", 503, "Unavailable", {}, body)
+            with (mock.patch.object(runner, "_opener", side_effect=error),
+                  mock.patch.object(error, "read", wraps=error.read, side_effect=read_error) as read,
+                  mock.patch.object(error, "close", wraps=error.close) as close):
+                with self.assertRaisesRegex(SwarmRunnerError, "503"):
+                    runner.run_shadow_json(**args)
+                read.assert_called_once_with(min(4096, runner.max_response_bytes))
+                close.assert_called_once_with()
+                self.assertTrue(body.closed)
+
+    def test_callable_rejects_nonempty_wrong_prefix(self) -> None:
+        result = SwarmCallResult({}, "{}", 0, 0, 0, "wrong")
+        with self.assertRaisesRegex(SwarmRunnerError, "prefix"):
+            CallableFlashRunner(lambda s, p: result).run_shadow_json(
+                role="scribe", locked_system_prefix="locked", user_payload="x")
+
     def test_extract_json_object_variants(self) -> None:
         self.assertEqual(extract_json_object('{"ok": true, "n": 1}'), {"ok": True, "n": 1})
 
@@ -250,7 +294,7 @@ class TestSwarmRunner(unittest.TestCase):
                 prompt_tokens=300,
                 completion_tokens=40,
                 elapsed_ms=5,
-                prefix_sha256="stale-prefix",
+                prefix_sha256="",
                 cached_l0_tokens=220,
             )
         )
@@ -291,7 +335,7 @@ class TestSwarmRunner(unittest.TestCase):
             def __init__(self, exc: Exception) -> None:
                 self._exc = exc
 
-            def read(self) -> bytes:
+            def read(self, size: int = -1) -> bytes:
                 raise self._exc
 
             def __enter__(self) -> _FailingReadResponse:

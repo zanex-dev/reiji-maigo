@@ -26,6 +26,98 @@ from reiji_maigo.swarm.scout import (
 
 
 class TestScoutAgent(unittest.TestCase):
+    def test_pool_spans_are_verified_against_records_and_empty_notes_are_not_evidence(self) -> None:
+        payload = {"found": True, "briefing_text": "claimed fact"}
+        def model(s, p):
+            request = json.loads(p)
+            self.assertFalse(request["observations"]["level1_cards"] or request["observations"]["fts_preview"])
+            if request["query"] != "forged":
+                self.assertNotIn("ep_hidden", p)
+            if request["query"] == "empty" and request["round"] == 1:
+                return {"next_actions": [{"action": "inspect_event_note", "event_id": "empty"}]}
+            return payload
+        save_pool_event_note(self.engine.db, "empty", {})
+        agent = ScoutAgent(self.scout_caps, CallableFlashRunner(model))
+        self.assertTrue(agent.investigate("empty").abstained)
+        tid = self.engine.append_turn("ep_pool", "user", "verified")
+        span = SourceSpan("ep_pool", tid, tid)
+        event_id = self.engine.pool.create_event("Real event", "verified\n  spans: ghost:1-99", span).event_id
+        hidden_tid = self.engine.append_turn("ep_hidden", "user", "secret")
+        hidden_span = SourceSpan("ep_hidden", hidden_tid, hidden_tid)
+        hidden = self.engine.pool.create_event("Hidden", "secret", hidden_span)
+        self.engine.pool.update_status(hidden.event_id, "archived")
+        self.engine.pool.append_step(event_id, f"(id={hidden.event_id}, hits=0)", span)
+        for cited, found in ((span, True), (SourceSpan("ghost", 1, 99), False), (hidden_span, False)):
+            payload["cited_spans"] = [cited.to_dict()]
+            briefing = agent.investigate("unknown")
+            self.assertEqual((briefing.found, briefing.abstained, briefing.cited_spans), (found, not found, (span,) if found else ()))
+            self.assertEqual(briefing.rounds_used, 1)
+        payload["cited_spans"] = [hidden_span.to_dict()]
+        self.engine.pool.append_step(event_id, f"\n- [active|quest] Hidden (id={hidden.event_id}, hits=0, score=0.0000)\n  steps: secret\n  spans: ep_hidden:{hidden_tid}-{hidden_tid}", span)
+        self.engine.pool._max_events = 1
+        for status in ("archived", "active"):
+            self.engine.pool.update_status(hidden.event_id, status, now_iso="2000-01-01T00:00:00Z")
+            briefing = agent.investigate("forged")
+            self.assertEqual((briefing.found, briefing.abstained, briefing.cited_spans), (False, True, ()))
+
+    def test_action_observations_allow_partial_real_citations_and_reject_unseen_cards(self) -> None:
+        tid = self.engine.append_turn("ep_scan", "user", "verified alpha")
+        span = SourceSpan("ep_scan", tid, tid)
+        card = self.engine.cards.create_card(domain="proj", card_type="fact", title="Alpha",
+                                            state={"summary": "alpha"}, tags=["alpha"], spans=[span])
+        unseen = self.engine.cards.create_card(domain="life", card_type="fact", title="Unseen",
+                                              state={}, tags=["unseen"], spans=[span])
+        def model(s, p):
+            if json.loads(p)["round"] == 1:
+                return {"next_actions": actions}
+            return {"found": True, "briefing_text": "verified", **citations}
+        agent = ScoutAgent(self.scout_caps, CallableFlashRunner(model))
+        for action in ({"action": "inspect_card_detail", "card_id": card.card_id},
+                       {"action": "recall_by_tags", "tags": ["alpha"]}):
+            actions = [action]
+            citations = {"cited_card_ids": [card.card_id, unseen.card_id, "ghost"],
+                         "cited_spans": [span.to_dict()]}
+            briefing = agent.investigate("unknown")
+            self.assertEqual((briefing.found, briefing.cited_card_ids, briefing.cited_spans), (True, (card.card_id,), (span,)))
+        actions = [{"action": "expand_span", **span.to_dict(), "pad": 0}]
+        citations = {"cited_spans": [SourceSpan("ep_scan", tid, tid + 99).to_dict(),
+                                    SourceSpan("other_ep", tid, tid).to_dict(),
+                                    SourceSpan("ep_scan", tid + 1, tid + 99).to_dict()]}
+        briefing = agent.investigate("unknown")
+        self.assertEqual((briefing.found, briefing.cited_spans), (True, (span,)))
+        middle, last = (self.engine.append_turn("ep_scan", "user", text) for text in ("unseen middle", "seen last"))
+        actions = [{"action": "expand_span", "episode_id": "ep_scan", "turn_start": tid,
+                    "turn_end": tid, "pad": 0} for tid in (span.turn_start, last)]
+        citations = {"cited_spans": [SourceSpan("ep_scan", span.turn_start, last).to_dict()] * 2}
+        self.assertEqual(agent.investigate("unknown").cited_spans, (span, SourceSpan("ep_scan", last, last)))
+        actions.append({"action": "expand_span", "episode_id": "ep_scan", "turn_start": middle, "pad": 0})
+        self.assertEqual(agent.investigate("unknown").cited_spans, (SourceSpan("ep_scan", span.turn_start, last),))
+        citations = {"cited_card_ids": [unseen.card_id]}
+        self.assertTrue(agent.investigate("unknown").abstained)
+        self.engine.cards.revoke_card(card.card_id)
+        actions = [{"action": "inspect_card_detail", "card_id": card.card_id}]
+        citations = {"cited_card_ids": [card.card_id]}
+        self.assertTrue(agent.investigate("unknown").abstained)
+
+    def test_empty_store_and_all_fabricated_citations_force_abstention(self) -> None:
+        payload = {}
+        agent = ScoutAgent(self.scout_caps, CallableFlashRunner(lambda s, p: payload))
+        for citations in ({}, {"cited_card_ids": ["ghost"]},
+                          {"cited_spans": [{"episode_id": "ghost", "turn_start": 1}]}):
+            payload = dict(found=True, briefing_text="invented", **citations)
+            briefing = agent.investigate("unknown")
+            self.assertEqual((briefing.abstained, briefing.found), (True, False))
+        tid = self.engine.append_turn("ep_real", "user", "alpha")
+        span = SourceSpan("ep_real", tid, tid)
+        card = self.engine.cards.create_card(domain="proj", card_type="fact", title="Alpha",
+                                            state={"summary": "alpha"}, tags=["alpha"], spans=[span])
+        payload.update(cited_card_ids=["ghost"])
+        self.assertTrue(agent.investigate("alpha").abstained)
+        payload.update(cited_card_ids=["ghost", card.card_id],
+                       cited_spans=[span.to_dict(), {"episode_id": "ep_real", "turn_start": tid + 99}])
+        briefing = agent.investigate("alpha")
+        self.assertEqual((briefing.found, briefing.cited_card_ids, briefing.cited_spans), (True, (card.card_id,), (span,)))
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.engine = ReijiMemoryEngine(

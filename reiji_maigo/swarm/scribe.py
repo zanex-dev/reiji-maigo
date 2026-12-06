@@ -270,6 +270,13 @@ def _clamp_span(raw_span: Any, bounds: _BatchBounds) -> tuple[SourceSpan, bool]:
         was_clamped = True
         clamped_start, clamped_end = clamped_end, clamped_start
 
+    real_turns = sorted(tid for tid, ep in bounds.turn_to_episode.items()
+                        if ep == resolved_ep and clamped_start <= tid <= clamped_end)
+    if not real_turns:
+        raise ValueError(f"SourceSpan has no real batch evidence for episode {resolved_ep!r}")
+    was_clamped |= (clamped_start, clamped_end) != (real_turns[0], real_turns[-1])
+    clamped_start, clamped_end = real_turns[0], real_turns[-1]
+
     return (
         SourceSpan(
             episode_id=resolved_ep,
@@ -402,6 +409,7 @@ class ScribeAgent:
             raise ValueError("watermark_key must be a non-empty string")
 
         self._caps = caps
+        self._db = caps._engine.db
         self._runner = runner
         self._batch_limit = batch_limit
         self._watermark_key = watermark_key.strip()
@@ -455,16 +463,17 @@ class ScribeAgent:
                 user_payload=user_payload,
             )
 
-            created_ids, updated_ids, skipped_banter, clamped_spans = (
-                self._apply_operations(
-                    call_result.data,
-                    bounds=bounds,
-                    now_iso=now_iso,
+            with self._db.transaction(immediate=True):
+                created_ids, updated_ids, skipped_banter, clamped_spans = (
+                    self._apply_operations(
+                        call_result.data,
+                        bounds=bounds,
+                        now_iso=now_iso,
+                    )
                 )
-            )
 
-            wm_after = max(wm_before, bounds.max_turn_id)
-            self._caps.set_watermark(self._watermark_key, wm_after)
+                wm_after = max(wm_before, bounds.max_turn_id)
+                self._caps.set_watermark(self._watermark_key, wm_after)
 
             elapsed_ms = int((time.monotonic() - started) * 1000)
             self._caps.record_telemetry(
@@ -546,6 +555,9 @@ class ScribeAgent:
         updated_ids: list[str] = []
         clamped_spans = 0
 
+        if not isinstance(data, Mapping) or not isinstance(data.get("operations"), list):
+            raise ValueError("Scribe response must be an object containing an operations list")
+
         raw_skipped = _coerce_int(data.get("skipped_banter"))
         if raw_skipped is not None and raw_skipped >= 0:
             skipped_banter = raw_skipped
@@ -557,19 +569,30 @@ class ScribeAgent:
                 skipped_banter = 0
 
         raw_ops = data.get("operations")
-        if not isinstance(raw_ops, list):
-            raw_ops = []
 
         for item in raw_ops:
             if not isinstance(item, Mapping):
-                continue
+                raise ValueError("Scribe operation must be an object")
+            if any(key in item and not isinstance(item[key], str) for key in ("op", "action")):
+                raise ValueError("Scribe op/action must be strings")
             op = str(item.get("op") or item.get("action") or "").strip().lower()
             if not op:
-                continue
+                raise ValueError("Scribe operation requires op/action")
 
             if op in ("skip_banter", "banter", "skip", "noop", "ignore"):
                 skipped_banter += 1
                 continue
+
+            if any(key in item and not isinstance(item[key], str) for key in ("title", "step", "event_id")):
+                raise ValueError("Scribe title, step and event_id must be strings")
+            if op not in ("create_event", "create", "open_event") and not str(item.get("event_id") or "").strip():
+                raise ValueError("Scribe operation requires event_id")
+            if op in ("update_status", "status") and not (
+                isinstance(item.get("status"), str) and item["status"].strip()
+            ):
+                raise ValueError("Scribe update_status requires status")
+            span, clamped = _clamp_span(item.get("span"), bounds)
+            clamped_spans += int(clamped)
 
             if op in ("create_event", "create", "open_event"):
                 title = str(item.get("title") or "").strip()
@@ -579,14 +602,10 @@ class ScribeAgent:
                 if not step and title:
                     step = title
                 if not title or not step:
-                    continue
+                    raise ValueError("Scribe create_event requires title or step")
 
                 raw_scope = str(item.get("scope") or _DEFAULT_SCOPE).strip().lower()
                 scope = raw_scope if raw_scope in _VALID_SCOPE_SET else _DEFAULT_SCOPE
-                span, clamped = _clamp_span(item.get("span"), bounds)
-                if clamped:
-                    clamped_spans += 1
-
                 ev = self._caps.create_event(
                     title,
                     step,
@@ -608,11 +627,7 @@ class ScribeAgent:
                 event_id = str(item.get("event_id") or "").strip()
                 step = str(item.get("step") or "").strip()
                 if not step:
-                    continue
-
-                span, clamped = _clamp_span(item.get("span"), bounds)
-                if clamped:
-                    clamped_spans += 1
+                    raise ValueError("Scribe append_step requires step")
 
                 valid_status = _normalize_status(item.get("status"))
 
@@ -671,6 +686,8 @@ class ScribeAgent:
                     _append_unique(updated_ids, event_id)
                 self._save_merged_detail(event_id, item.get("detail"), now_iso=now_iso)
                 continue
+
+            raise ValueError(f"Unsupported Scribe operation: {op!r}")
 
         return created_ids, updated_ids, skipped_banter, clamped_spans
 
@@ -773,12 +790,13 @@ class AsyncScribeWorker:
     def flush(self, timeout: float | None = 5.0) -> bool:
         """Synchronously drain all pending and currently undigested turns.
 
-        Returns True if drained before ``timeout``, or False if timed out.
+        Returns True if drained, or False on digestion failure, closure with pending work, or timeout.
         """
         deadline = None if timeout is None else (time.monotonic() + float(timeout))
         with self._cond:
-            if self._closed and not self._thread.is_alive():
-                return True
+            if self._closed:
+                return (not self.is_alive and self._last_error is None
+                        and self._pending_count == 0 and self._processed_seq >= self._notify_seq)
             self._flush_request_gen += 1
             target_gen = self._flush_request_gen
             target_seq = self._notify_seq
@@ -788,6 +806,8 @@ class AsyncScribeWorker:
                 self._flush_done_gen < target_gen
                 or self._processed_seq < target_seq
             ):
+                if self._flush_done_gen >= target_gen and self._last_error is not None:
+                    return False
                 if not self._thread.is_alive():
                     return self._flush_done_gen >= target_gen and self._processed_seq >= target_seq
                 if deadline is not None:
@@ -797,9 +817,9 @@ class AsyncScribeWorker:
                     self._cond.wait(timeout=remaining)
                 else:
                     self._cond.wait()
-            return True
+            return self._last_error is None
 
-    def close(self, *, flush: bool = True, timeout: float | None = 5.0) -> None:
+    def close(self, *, flush: bool = True, timeout: float | None = 5.0) -> bool:
         """Shut down the daemon worker cleanly, optionally draining pending work first."""
         if flush:
             self.flush(timeout=timeout)
@@ -809,6 +829,7 @@ class AsyncScribeWorker:
                 self._cond.notify_all()
         if self._thread.is_alive():
             self._thread.join(timeout=timeout)
+        return not self._thread.is_alive()
 
     def __enter__(self) -> AsyncScribeWorker:
         return self
@@ -822,6 +843,12 @@ class AsyncScribeWorker:
                 while True:
                     flush_pending = self._flush_request_gen > self._flush_done_gen
                     has_pending = self._pending_count > 0
+
+                    if self._last_error is not None and self._last_notify_at is None and not flush_pending:
+                        if self._closed:
+                            return
+                        self._cond.wait()
+                        continue
 
                     if not flush_pending and not has_pending:
                         if self._closed:
@@ -881,7 +908,7 @@ class AsyncScribeWorker:
                         self._on_report(report)
                     if prev_watermark is not None and report.watermark_after <= prev_watermark:
                         # Guard against infinite loops if a mock/failing store stalls watermark
-                        break
+                        raise RuntimeError("Scribe watermark did not advance")
                     prev_watermark = report.watermark_after
             except Exception as exc:  # noqa: BLE001
                 batch_error = exc
@@ -895,7 +922,9 @@ class AsyncScribeWorker:
                 if batch_reports:
                     self._reports.extend(batch_reports)
                 self._last_error = batch_error
-                if batch_seq > self._processed_seq:
+                if batch_error is not None:
+                    self._pending_count += max(1, batch_seq - self._processed_seq)
+                elif batch_seq > self._processed_seq:
                     self._processed_seq = batch_seq
                 if batch_flush_gen > self._flush_done_gen:
                     self._flush_done_gen = batch_flush_gen

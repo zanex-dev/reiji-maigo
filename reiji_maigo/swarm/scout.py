@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from reiji_maigo import LOCKED_DOMAINS, SourceSpan
+from reiji_maigo.pool.active_pool import _render_event_block, _utc_now_iso, compute_retention_score
 from reiji_maigo.swarm.guards import ScoutCapabilities
 from reiji_maigo.swarm.runner import SwarmModelRunner
 
@@ -453,12 +454,14 @@ class ScoutAgent:
         actions_log: list[str] = []
 
         # --- Layer 1 + Top-K Layer 2 initial read-only prefetch ---
+        observed_spans: set[tuple[str, int, int]] = set()
         observations: dict[str, Any] = self._build_initial_observations(
             query=cleaned_query,
             domain=domain,
             hint_tags=cleaned_hints,
             scanned_shell_tokens=scanned_shell_tokens,
             scanned_detail_tokens=scanned_detail_tokens,
+            observed_spans=observed_spans,
         )
         action_results: list[dict[str, Any]] = []
         observations["action_results"] = action_results
@@ -560,12 +563,24 @@ class ScoutAgent:
         )
         raw_turns_scanned = len(scanned_turns)
 
+        observed_turns = set(scanned_turns)
+        observed_turns.update((t["episode_id"], t["turn_id"]) for t in observations["fts_preview"])
+        for source in [observations, *action_results]:
+            for record in [*(source.get("level1_cards") or source.get("cards") or ()),
+                           source.get("card"), source.get("event")]:
+                for raw_span in record.get("spans", ()) if isinstance(record, Mapping) else ():
+                    if (span := _parse_source_span(raw_span)) is not None:
+                        observed_spans.add((span.episode_id, span.turn_start, span.turn_end))
         briefing = self._build_briefing(
             query=cleaned_query,
             final_payload=final_payload,
             rounds_used=rounds_used,
             raw_turns_scanned=raw_turns_scanned,
             scanned_raw_tokens=scanned_raw_tokens,
+            observed_card_ids=set(scanned_shell_tokens), observed_turns=observed_turns, observed_spans=observed_spans,
+            has_observed_evidence=bool(scanned_shell_tokens or observed_turns
+                                       or any(r.get("event") or r.get("note") for r in action_results)
+                                       or re.search(r"(?m)^- \[", observations["pool_snapshot"])),
         )
 
         self._emit_telemetry(
@@ -590,14 +605,27 @@ class ScoutAgent:
         hint_tags: tuple[str, ...],
         scanned_shell_tokens: dict[str, int],
         scanned_detail_tokens: dict[str, int],
+        observed_spans: set[tuple[str, int, int]],
     ) -> dict[str, Any]:
         pool_text = ""
+        now_iso = _utc_now_iso()
         try:
-            raw_pool = self._caps.pool_snapshot(include_undigested=False)
+            raw_pool = self._caps.pool_snapshot(now_iso=now_iso, include_undigested=False)
             if isinstance(raw_pool, str):
                 pool_text = raw_pool[:_MAX_POOL_SNAPSHOT_CHARS]
         except Exception:
             pool_text = ""
+
+        if pool_text:
+            pool = self._caps._engine.pool
+            offset = len("[ActivePool]\n")
+            for score, event in sorted(((compute_retention_score(ev, now_iso), ev) for ev in pool.list_events()),
+                                       key=lambda item: (item[0], item[1].last_touched_at), reverse=True)[:pool.max_events]:
+                block = _render_event_block(event, score)
+                if not pool_text.startswith(block, offset):
+                    break
+                observed_spans.update((sp.episode_id, sp.turn_start, sp.turn_end) for sp in event.spans)
+                offset += len(block) + 1
 
         catalog_tags = self._safe_list_tags(domain=domain)
         seed_tags = _match_query_tags(query, hint_tags, catalog_tags)
@@ -729,6 +757,8 @@ class ScoutAgent:
                     "found": False,
                 }, dedup_key
             fields = _extract_card_fields(card)
+            if fields["lifecycle_status"] != "active":
+                return {"action": action_name, "card_id": card_id, "found": False}, dedup_key
             if fields["detail"]:
                 scanned_detail_tokens[card_id] = estimate_tokens(fields["detail"])
             scanned_shell_tokens.setdefault(
@@ -999,6 +1029,8 @@ class ScoutAgent:
         rounds_used: int,
         raw_turns_scanned: int,
         scanned_raw_tokens: int,
+        observed_card_ids: set[str], observed_turns: set[tuple[str, int]],
+        observed_spans: set[tuple[str, int, int]], has_observed_evidence: bool,
     ) -> ScoutBriefing:
         if final_payload is None:
             return self._abstained_briefing(
@@ -1036,7 +1068,7 @@ class ScoutAgent:
         if isinstance(raw_cids, (list, tuple)):
             for cid in raw_cids:
                 s = str(cid).strip()
-                if s and s not in seen_cids:
+                if s in observed_card_ids and s not in seen_cids:
                     seen_cids.add(s)
                     cited_card_ids_list.append(s)
 
@@ -1048,9 +1080,26 @@ class ScoutAgent:
                 sp = _parse_source_span(item)
                 if sp is not None:
                     key = (sp.episode_id, sp.turn_start, sp.turn_end)
-                    if key not in seen_spans:
-                        seen_spans.add(key)
-                        cited_spans_list.append(sp)
+                    verified_spans = [sp] if key in observed_spans else []
+                    if not verified_spans:
+                        for tid in sorted(tid for ep, tid in observed_turns
+                                          if ep == sp.episode_id and sp.turn_start <= tid <= sp.turn_end):
+                            if verified_spans and tid == verified_spans[-1].turn_end + 1:
+                                verified_spans[-1] = SourceSpan(sp.episode_id, verified_spans[-1].turn_start, tid)
+                            else:
+                                verified_spans.append(SourceSpan(sp.episode_id, tid, tid))
+                    for sp in verified_spans:
+                        key = (sp.episode_id, sp.turn_start, sp.turn_end)
+                        if key not in seen_spans:
+                            seen_spans.add(key)
+                            cited_spans_list.append(sp)
+
+        if not cited_card_ids_list and not cited_spans_list and (
+            raw_cids or raw_spans or not has_observed_evidence
+        ):
+            return self._abstained_briefing(
+                query=query, rounds_used=rounds_used, raw_turns_scanned=raw_turns_scanned,
+            )
 
         if distilled_tokens > 0 and scanned_raw_tokens > 0:
             compression_ratio = round(scanned_raw_tokens / distilled_tokens, 2)

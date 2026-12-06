@@ -245,6 +245,7 @@ class HttpFlashRunner:
         timeout: float = 30.0,
         temperature: float = 0.0,
         max_tokens: int | None = None,
+        max_response_bytes: int = 4 * 1024 * 1024,
         response_format_json: bool = True,
         extra_headers: Mapping[str, str] | None = None,
         env: Mapping[str, str] | None = None,
@@ -266,6 +267,9 @@ class HttpFlashRunner:
         self.timeout: float = float(timeout)
         self.temperature: float = float(temperature)
         self.max_tokens: int | None = max_tokens
+        if isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int) or max_response_bytes <= 0:
+            raise ValueError("max_response_bytes must be a positive integer")
+        self.max_response_bytes = max_response_bytes
         self.response_format_json: bool = bool(response_format_json)
         self.extra_headers: dict[str, str] = dict(extra_headers) if extra_headers else {}
         self._opener: Callable[..., Any] = urllib.request.urlopen if opener is None else opener
@@ -316,15 +320,22 @@ class HttpFlashRunner:
         started = time.perf_counter()
         try:
             with self._opener(req, timeout=self.timeout) as resp:
-                raw_bytes = resp.read()
+                raw_bytes = resp.read(self.max_response_bytes + 1)
+                if len(raw_bytes) > self.max_response_bytes:
+                    raise SwarmRunnerError("Flash response exceeds byte limit")
+                remote_prefix = resp.headers.get("X-Reiji-Prefix-SHA256")
+                if remote_prefix is not None and remote_prefix != prefix_sha256:
+                    raise SwarmRunnerError("Flash L0 prefix SHA-256 mismatch")
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
-                err_bytes = exc.read()
+                err_bytes = exc.read(min(4096, self.max_response_bytes))
                 if err_bytes:
                     detail = err_bytes.decode("utf-8", errors="replace")[:300]
-            except Exception:
-                detail = ""
+            except (OSError, http.client.HTTPException) as read_error:
+                detail = f"error body read failed: {read_error}"
+            finally:
+                exc.close()
             raise SwarmRunnerError(
                 f"Flash HTTP {exc.code} for role={_role!r} at {endpoint}: {detail or exc.reason}"
             ) from exc
@@ -444,6 +455,8 @@ class CallableFlashRunner:
         elapsed_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
 
         if isinstance(result, SwarmCallResult):
+            if result.prefix_sha256 and result.prefix_sha256 != prefix_sha256:
+                raise SwarmRunnerError("Callable L0 prefix SHA-256 mismatch")
             if result.prefix_sha256 == prefix_sha256:
                 return result
             return SwarmCallResult(

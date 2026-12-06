@@ -9,6 +9,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from reiji_maigo import SourceSpan
 from reiji_maigo.engine import ReijiMemoryEngine
@@ -19,6 +20,7 @@ from reiji_maigo.swarm.guards import (
 )
 from reiji_maigo.swarm.runner import (
     CallableFlashRunner,
+    SwarmCallResult,
     SwarmJSONError,
     SwarmRunnerError,
     compute_prefix_sha256,
@@ -49,6 +51,57 @@ def _append_turn(engine: ReijiMemoryEngine, episode_id: str, role: str, content:
 
 
 class TestScribeAgent(unittest.TestCase):
+    def test_malformed_operations_and_interleaved_evidence_preserve_watermark(self) -> None:
+        _append_turn(self.engine, "ep_a", "user", "alpha")
+        b2 = _append_turn(self.engine, "ep_b", "user", "beta")
+        a3 = _append_turn(self.engine, "ep_a", "user", "alpha done")
+        good = {"action": " CrEaTe_EvEnT ", "title": "Alpha", "step": "done",
+                "span": {"episode_id": "ep_a", "turn_start": b2, "turn_end": a3}}
+        bad_ops = [None, {}, {"op": "unknown"}, {"op": True}, {"op": [], "action": "noop"},
+                   {"op": "create_event"}, {"op": "append_step", "step": []},
+                   {"op": "touch_event"}, {"op": "update_status", "event_id": "x"}]
+        payloads = [SwarmCallResult([], "[]", 0, 0, 0, ""), {}, {"operations": "invalid"},
+                    *({"operations": [good, bad]} for bad in bad_ops),
+                    {"operations": [{**good, "span": {**good["span"], "turn_end": b2}}]}]
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                scribe = ScribeAgent(self.caps, CallableFlashRunner(lambda s, p: payload))
+                with self.assertRaises(ValueError):
+                    scribe.digest_once()
+                self.assertEqual(self.caps.get_watermark("pool_digested"), 0)
+                self.assertEqual(self.caps.list_events(), [])
+        scribe = ScribeAgent(self.caps, CallableFlashRunner(lambda s, p: {"operations": [good]}))
+        report = scribe.digest_once()
+        self.assertEqual(self.caps.get_event(report.created_ids[0]).spans, (SourceSpan("ep_a", a3, a3),))
+        self.assertEqual(report.watermark_after, a3)
+
+    def test_note_and_watermark_failures_roll_back_entire_batch_before_retry(self) -> None:
+        tid = _append_turn(self.engine, "ep_tx", "user", "commit alpha")
+        existing = self.caps.create_event("Existing", "before", SourceSpan("ep_tx", tid, tid))
+        def model(s, p):
+            with self.engine.db.read_connection() as conn:
+                self.assertFalse(conn.in_transaction)
+            return {"operations": [
+                {"op": "append_step", "event_id": existing.event_id, "step": "after"},
+                {"op": "create_event", "title": "New", "step": "created", "detail": {"fact": 1}}]}
+        scribe = ScribeAgent(self.caps, CallableFlashRunner(model))
+        for method in ("save_event_note", "set_watermark"):
+            original = getattr(type(self.caps), method)
+            def fail(caps, *args, **kwargs):
+                original(caps, *args, **kwargs)
+                raise RuntimeError("injected persistence failure")
+            with mock.patch.object(type(self.caps), method, fail):
+                with self.assertRaisesRegex(RuntimeError, "injected"):
+                    scribe.digest_once()
+            self.assertEqual(self.caps.get_watermark("pool_digested"), 0)
+            self.assertEqual(self.caps.list_events(), [existing])
+            with self.engine.db.read_connection() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM pool_event_notes").fetchone()[0], 0)
+        report = scribe.digest_once()
+        self.assertEqual(len(self.caps.list_events()), 2)
+        self.assertEqual(len(self.caps.get_event(existing.event_id).steps), 2)
+        self.assertEqual(report.watermark_after, tid)
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.engine = ReijiMemoryEngine(
@@ -346,7 +399,7 @@ class TestScribeAgent(unittest.TestCase):
                 prompt_tokens=500,
                 completion_tokens=90,
                 elapsed_ms=11,
-                prefix_sha256="override-me",
+                prefix_sha256=compute_prefix_sha256(system),
                 cached_l0_tokens=360,
             )
 
@@ -414,6 +467,45 @@ class TestScribeAgent(unittest.TestCase):
 
 
 class TestAsyncScribeWorker(unittest.TestCase):
+    def test_failed_flush_retries_and_closed_worker_does_not_claim_drain(self) -> None:
+        tid = _append_turn(self.engine, "ep_retry", "user", "retry")
+        runner = mock.Mock(side_effect=ValueError("bad operations"))
+        scribe = ScribeAgent(self.caps, CallableFlashRunner(lambda s, p: runner(s, p)))
+        worker = AsyncScribeWorker(scribe, min_turns=2)
+        try:
+            worker.notify("ep_retry", tid)
+            self.assertFalse(worker.flush(timeout=1))
+            self.assertIsInstance(worker.last_error, ValueError)
+            self.assertEqual(self.caps.get_watermark("pool_digested"), 0)
+            runner.side_effect = None
+            runner.return_value = {"operations": []}
+            self.assertTrue(worker.flush(timeout=1))
+            self.assertIsNone(worker.last_error)
+            self.assertEqual(self.caps.get_watermark("pool_digested"), tid)
+        finally:
+            self.assertTrue(worker.close(flush=False))
+        self.assertTrue(worker.flush(timeout=0.01))
+        self.assertFalse(worker.notify("ep_retry", tid))
+
+    def test_close_timeout_reports_live_thread_and_undrained_work(self) -> None:
+        tid = _append_turn(self.engine, "ep_slow", "user", "slow")
+        started, release = threading.Event(), threading.Event()
+        def slow(s, p):
+            started.set()
+            release.wait(2)
+            raise ValueError("still pending")
+        worker = AsyncScribeWorker(ScribeAgent(self.caps, CallableFlashRunner(slow)), debounce_sec=0)
+        try:
+            worker.notify("ep_slow", tid)
+            self.assertTrue(started.wait(1))
+            self.assertIs(worker.close(timeout=0.01), False)
+            self.assertTrue(worker.is_alive)
+        finally:
+            release.set()
+            worker.close(flush=False, timeout=2)
+        self.assertFalse(worker.is_alive)
+        self.assertFalse(worker.flush(timeout=0.01))
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.engine = ReijiMemoryEngine(
