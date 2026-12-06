@@ -247,6 +247,39 @@ class TestRoiLedgerPlugin(unittest.TestCase):
         self.assertFalse(drifted["ok"])
         self.assertGreater(Decimal(drifted["drift_usd"]), USD_QUANT)
 
+    def test_pricing_snapshots_preserve_reconciliation_after_rate_changes(self) -> None:
+        ledger = RoiLedger(self.db)
+        for rate in ("0.15", "0.90"):
+            ledger.set_pricing(flash_input=rate, flagship_input=rate)
+            record_swarm_telemetry(self.db, role="scout", action="recall",
+                                   metrics={"prompt_tokens": 10000, "saved_flagship_tokens": 5000})
+            self.assertEqual(ledger.sync_from_swarm_telemetry(), 1)
+            ledger.record_window_saving("ep", 1000)
+        ledger.set_pricing(flash_input="2.00", flagship_input="4.00")
+        report = RoiLedger(self.db).reconcile()
+        self.assertIs(report["ok"], True)
+        self.assertEqual(report["drift_usd"], "0.0000000")
+        with self.db.read_connection() as conn:
+            rates = [json.loads(r[0])["flash_input"] for r in conn.execute(
+                "SELECT pricing_json FROM roi_ledger_entries ORDER BY id")]
+        self.assertEqual(rates, ["0.15", "0.15", "0.90", "0.90"])
+
+    def test_legacy_pricing_migration_and_nested_transaction_rollback(self) -> None:
+        ledger = RoiLedger(self.db)
+        record_swarm_telemetry(self.db, role="scribe", action="digest", metrics={"prompt_tokens": 100})
+        ledger.sync_from_swarm_telemetry()
+        with self.db.transaction() as conn:
+            conn.execute("ALTER TABLE roi_ledger_entries DROP COLUMN pricing_json")
+        with self.assertRaisesRegex(RuntimeError, "rollback"):
+            with self.db.transaction():
+                ensure_roi_tables(self.db)
+                ledger.record_window_saving("rollback", 100)
+                raise RuntimeError("rollback")
+        ensure_roi_tables(self.db)
+        ensure_roi_tables(self.db)
+        self.assertTrue(ledger.reconcile()["ok"])
+        self.assertEqual(ledger.summary()["entries_count"], 1)
+
     def test_set_pricing_persists_and_validates(self) -> None:
         ledger = RoiLedger(self.db)
         updated = ledger.set_pricing(

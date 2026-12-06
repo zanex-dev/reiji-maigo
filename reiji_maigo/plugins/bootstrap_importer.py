@@ -267,18 +267,10 @@ class BootstrapImporter:
         self._ensure_tables()
 
     def _ensure_tables(self) -> None:
-        with self._engine.db.transaction() as conn:
-            conn.executescript(_IMPORT_FINGERPRINTS_SQL)
-
-    def _fingerprint_exists(self, fingerprint: str) -> int | None:
-        with self._engine.db.read_connection() as conn:
-            row = conn.execute(
-                "SELECT turn_id FROM import_fingerprints WHERE fingerprint = ?",
-                (fingerprint,),
-            ).fetchone()
-        if row is None:
-            return None
-        return int(row["turn_id"])
+        with self._engine.db.transaction(immediate=True) as conn:
+            for statement in _IMPORT_FINGERPRINTS_SQL.split(";"):
+                if statement.strip():
+                    conn.execute(statement)
 
     def _import_turn_if_new(
         self,
@@ -293,23 +285,24 @@ class BootstrapImporter:
     ) -> tuple[bool, int]:
         """Deduplicate and append a sanitized turn. Returns ``(was_imported, turn_id)``."""
         fp = compute_import_fingerprint(source_kind, episode_id, source_seq, role, content)
-        existing_turn_id = self._fingerprint_exists(fp)
-        if existing_turn_id is not None:
-            return False, existing_turn_id
-
-        turn_id = self._engine.append_turn(
-            episode_id,
-            role,
-            content,
-            created_at=created_at,
-            origin_trust=origin_trust,
-            sanitize=True,
-        )
-        now = _utc_now_iso()
-        with self._engine.db.transaction() as conn:
+        with self._engine.db.transaction(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT turn_id FROM import_fingerprints WHERE fingerprint = ?", (fp,)
+            ).fetchone()
+            if row is not None:
+                return False, int(row["turn_id"])
+            turn_id = self._engine.append_turn(
+                episode_id,
+                role,
+                content,
+                created_at=created_at,
+                origin_trust=origin_trust,
+                sanitize=True,
+            )
+            now = _utc_now_iso()
             conn.execute(
                 """
-                INSERT OR IGNORE INTO import_fingerprints (
+                INSERT INTO import_fingerprints (
                     fingerprint, source_kind, episode_id, turn_id, imported_at
                 )
                 VALUES (?, ?, ?, ?, ?)
@@ -366,7 +359,7 @@ class BootstrapImporter:
         skipped_invalid = 0
         turn_ids: list[int] = []
 
-        with target.open("r", encoding="utf-8", errors="replace") as handle:
+        with target.open("r", encoding="utf-8-sig", errors="replace") as handle:
             for line_no, raw_line in enumerate(handle, start=1):
                 stripped = raw_line.strip()
                 if not stripped:

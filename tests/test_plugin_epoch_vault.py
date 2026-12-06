@@ -310,6 +310,42 @@ class TestEpochColdVaultPlugin(unittest.TestCase):
         summary_after = self.vault.vault_summary(self.engine)
         self.assertEqual(summary_after["hot_stub_cards"], 1)
 
+    def test_restore_rejects_non_stubs_and_invalid_stub_metadata(self) -> None:
+        seeded = self._seed_hot_dataset()
+        self.vault.seal_epoch(self.engine, now_iso=seeded["now_iso"], confirm=True)
+        cid = "card-old-sup"
+        stub = self.engine.cards.get_card(cid).state
+        restored = self.vault.restore_card(self.engine, cid)
+        states = [restored.state, {"edited": True},
+                  {**stub, COLD_STUB_KEY: 1}, {**stub, COLD_EPOCH_ID_KEY: ""},
+                  {**stub, COLD_EPOCH_ID_KEY: 123}, {**stub, COLD_PAYLOAD_SHA256_KEY: "bad"},
+                  {**stub, COLD_PAYLOAD_SHA256_KEY: None}]
+        for state in states:
+            with self.subTest(state=state):
+                with self.engine.db.transaction() as conn:
+                    conn.execute("UPDATE memory_cards SET state_json = ?, lifecycle_status = 'active' WHERE card_id = ?",
+                                 (json.dumps(state), cid))
+                with self.assertRaises(ValueError):
+                    self.vault.restore_card(self.engine, cid)
+                self.assertEqual(self.engine.cards.get_card(cid).state, state)
+
+    def test_restore_cas_preserves_concurrent_edit(self) -> None:
+        seeded = self._seed_hot_dataset()
+        self.vault.seal_epoch(self.engine, now_iso=seeded["now_iso"], confirm=True)
+        verify = self.vault._verify_epoch_dir_from_disk
+        def edit_during_verification(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            with self.engine.db.transaction() as conn:
+                conn.execute("UPDATE memory_cards SET state_json = ? WHERE card_id = ?",
+                             ('{"edited":true}', "card-old-sup"))
+            return result
+        with mock.patch.object(self.vault, "_verify_epoch_dir_from_disk", side_effect=edit_during_verification):
+            with self.assertRaises(ValueError):
+                self.vault.restore_card(self.engine, "card-old-sup")
+        self.assertEqual(self.engine.cards.get_card("card-old-sup").state, {"edited": True})
+        with self.engine.db.read_connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM audit_chain WHERE action = 'epoch_card_restored'").fetchone()[0], 0)
+
     def test_failed_disk_verification_aborts_before_mutating_hot_store(self) -> None:
         seeded = self._seed_hot_dataset()
         now_iso = str(seeded["now_iso"])

@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS roi_ledger_entries (
     cliff_200k_avoided INTEGER NOT NULL DEFAULT 0,
     flash_cost_nano INTEGER NOT NULL DEFAULT 0,
     gross_saved_nano INTEGER NOT NULL DEFAULT 0,
+    pricing_json TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -182,8 +183,13 @@ def _table_exists(conn: Any, table_name: str) -> bool:
 
 def ensure_roi_tables(db: ReijiDatabase) -> None:
     """Idempotently create ROI ledger and pricing configuration tables."""
-    with db.transaction() as conn:
-        conn.executescript(_ROI_SCHEMA_SQL)
+    with db.transaction(immediate=True) as conn:
+        for statement in _ROI_SCHEMA_SQL.split(";"):
+            if statement.strip():
+                conn.execute(statement)
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(roi_ledger_entries)")}
+        if "pricing_json" not in columns:
+            conn.execute("ALTER TABLE roi_ledger_entries ADD COLUMN pricing_json TEXT")
 
 
 class RoiLedger:
@@ -300,9 +306,10 @@ class RoiLedger:
                         cliff_200k_avoided,
                         flash_cost_nano,
                         gross_saved_nano,
+                        pricing_json,
                         created_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         telemetry_id,
@@ -315,6 +322,7 @@ class RoiLedger:
                         1 if fields["cliff_200k_avoided"] else 0,
                         flash_cost_nano,
                         gross_saved_nano,
+                        json.dumps({k: str(v) for k, v in pricing.items()}),
                         created_at,
                     ),
                 )
@@ -361,11 +369,13 @@ class RoiLedger:
                     cliff_200k_avoided,
                     flash_cost_nano,
                     gross_saved_nano,
+                    pricing_json,
                     created_at
                 )
-                VALUES (NULL, ?, 'main_window', 0, 0, 0, ?, ?, 0, ?, ?)
+                VALUES (NULL, ?, 'main_window', 0, 0, 0, ?, ?, 0, ?, ?, ?)
                 """,
-                (ep, saved_tokens, 1 if cliff else 0, gross_saved_nano, ts),
+                (ep, saved_tokens, 1 if cliff else 0, gross_saved_nano,
+                 json.dumps({k: str(v) for k, v in pricing.items()}), ts),
             )
             entry_id = int(cur.lastrowid)
 
@@ -484,7 +494,7 @@ class RoiLedger:
         with self.db.read_connection() as conn:
             ledger_rows = conn.execute(
                 """
-                SELECT source_telemetry_id, flash_cost_nano, gross_saved_nano
+                SELECT source_telemetry_id, flash_cost_nano, gross_saved_nano, pricing_json
                 FROM roi_ledger_entries
                 WHERE source_telemetry_id IS NOT NULL
                 """
@@ -506,8 +516,13 @@ class RoiLedger:
         ledger_ids: set[int] = set()
         ledger_flash_nano = 0
         ledger_saved_nano = 0
+        entry_pricing = {}
         for row in ledger_rows:
             ledger_ids.add(int(row["source_telemetry_id"]))
+            if row["pricing_json"]:
+                entry_pricing[int(row["source_telemetry_id"])] = {
+                    k: Decimal(v) for k, v in json.loads(row["pricing_json"]).items()
+                }
             ledger_flash_nano += int(row["flash_cost_nano"])
             ledger_saved_nano += int(row["gross_saved_nano"])
 
@@ -524,16 +539,17 @@ class RoiLedger:
                 raw_metrics = {}
             metrics = raw_metrics if isinstance(raw_metrics, Mapping) else {}
             fields = _extract_telemetry_fields(role, metrics)
+            row_pricing = entry_pricing.get(tid, pricing)
             telemetry_flash_nano += _compute_flash_cost_nano(
                 prompt_tokens=fields["prompt_tokens"],
                 cached_l0_tokens=fields["cached_l0_tokens"],
                 completion_tokens=fields["completion_tokens"],
-                pricing=pricing,
+                pricing=row_pricing,
             )
             telemetry_saved_nano += _compute_gross_saved_nano(
                 saved_flagship_tokens=fields["saved_flagship_tokens"],
                 cliff_200k_avoided=fields["cliff_200k_avoided"],
-                pricing=pricing,
+                pricing=row_pricing,
             )
 
         missing_in_ledger = sorted(telemetry_ids - ledger_ids)

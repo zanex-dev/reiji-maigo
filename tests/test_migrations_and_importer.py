@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 import io
 import json
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+from threading import Barrier, Event
 import unittest
 from unittest import mock
 
@@ -138,6 +140,57 @@ class TestSchemaMigrations(unittest.TestCase):
 
 
 class TestBootstrapImporter(unittest.TestCase):
+    def test_concurrent_import_is_atomic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            transcript = root / "concurrent.jsonl"
+            transcript.write_text('{"role":"user","content":"same turn"}\n', encoding="utf-8")
+            with ReijiMemoryEngine(home=root / "home", load_plugins=False) as engine:
+                importer = BootstrapImporter(engine)
+                barrier, overlap = Barrier(4), Event()
+                append_turn = engine.append_turn
+                def delayed_append(*args, **kwargs):
+                    overlap.wait(0.1)
+                    overlap.set()
+                    return append_turn(*args, **kwargs)
+                def run_import(_):
+                    barrier.wait(timeout=5)
+                    return importer.import_transcript_jsonl(transcript)
+                with mock.patch.object(engine, "append_turn", side_effect=delayed_append):
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        results = list(pool.map(run_import, range(4)))
+                self.assertEqual(sum(r["imported"] for r in results), 1)
+                self.assertEqual(sum(r["skipped_duplicates"] for r in results), 3)
+                self.assertEqual(sum(r["skipped_invalid"] for r in results), 0)
+                with engine.db.read_connection() as conn:
+                    for table in ("raw_turns", "import_fingerprints"):
+                        self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 1)
+
+    def test_bom_first_line_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = Path(tmp) / "bom.jsonl"
+            transcript.write_text('{"role":"user","content":"BOM first line"}\n', encoding="utf-8-sig")
+            with ReijiMemoryEngine(home=Path(tmp) / "home", load_plugins=False) as engine:
+                result = BootstrapImporter(engine).import_transcript_jsonl(transcript)
+                self.assertEqual((result["imported"], result["skipped_invalid"]), (1, 0))
+
+    def test_fingerprint_failure_rolls_back_turn_and_nested_table_creation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with ReijiMemoryEngine(home=Path(tmp) / "home", load_plugins=False) as engine:
+                with self.assertRaisesRegex(RuntimeError, "rollback"):
+                    with engine.db.transaction():
+                        BootstrapImporter(engine)
+                        raise RuntimeError("rollback")
+                importer = BootstrapImporter(engine)
+                with engine.db.transaction() as conn:
+                    conn.execute("CREATE TRIGGER reject_import BEFORE INSERT ON import_fingerprints "
+                                 "BEGIN SELECT RAISE(ABORT, 'reject fingerprint'); END")
+                with self.assertRaises(sqlite3.IntegrityError):
+                    importer._import_turn_if_new(source_kind="test", episode_id="ep", source_seq=1,
+                                                 role="user", content="rollback turn")
+                with engine.db.read_connection() as conn:
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM raw_turns").fetchone()[0], 0)
+
     def test_import_transcript_jsonl_sanitizes_dedups_and_skips_media_and_reparse(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)

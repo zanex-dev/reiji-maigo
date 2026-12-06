@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import sqlite3
 import unittest
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from reiji_maigo.plugins.hybrid_reranker import (
     PLUGIN_NAME,
     PROVIDER_NAME,
     create_plugin,
+    _load_active_cards,
     inspect_foresight,
     sweep_expired_foresight,
 )
@@ -100,6 +102,62 @@ class HybridRerankerPluginTests(unittest.TestCase):
         self.assertEqual(ns_dream.rerank_action, "dream")
         self.assertEqual(ns_dream.card_id, ["c1"])
         self.assertEqual(ns_dream.top_k, 2)
+
+    def test_recall_rejects_nonfinite_penalty_and_nonstring_time_even_when_disabled(self) -> None:
+        for top_k in (0, 3):
+            for penalty in (float("nan"), float("inf"), -float("inf"), -1, True, "0.5"):
+                with self.subTest(top_k=top_k, penalty=penalty), self.assertRaises(ValueError):
+                    self.reranker.hybrid_recall(self.engine, "", top_k=top_k, expired_penalty=penalty)
+            for now in (123, False, [], {}):
+                with self.subTest(top_k=top_k, now=now), self.assertRaises(TypeError):
+                    self.reranker.hybrid_recall(self.engine, "", top_k=top_k, now_iso=now)
+
+    def test_batch_load_matches_cards_and_bounds_recall_selects(self) -> None:
+        tid = self.engine.append_turn("batch", "user", "needle")
+        cards = [self.engine.cards.create_card(
+            "infra", "note", "needle", {"index": i}, [f"tag{i}", "shared"],
+            [SourceSpan("batch", tid, tid)], card_id=f"batch{i:03}",
+            valid_from="2020-01-01", updated_at="2020-01-01",
+        ) for i in range(50)]
+        self.assertEqual(_load_active_cards(self.engine, domain="infra"), cards)
+        ppr = self.engine.cards.recall_level1("infra", ["tag0"], top_k=50)
+        ppr_ranks = {c.card_id: rank for rank, c in enumerate(ppr, 1)}
+        expected = sorted(enumerate(cards, 1), key=lambda pair: (
+            -round(1 / (60 + ppr_ranks[pair[1].card_id]) + 2 / (60 + pair[0]), 10), pair[1].card_id))
+        statements = []
+        with self.engine.db.read_connection() as conn:
+            conn.set_trace_callback(statements.append)
+            try:
+                hits = self.reranker.hybrid_recall(self.engine, "needle", domain="infra", query_tags=["tag0"], top_k=3)
+            finally:
+                conn.set_trace_callback(None)
+        selects = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
+        self.assertLessEqual(len(selects), 25, f"SELECT count: {len(selects)}")
+        self.assertEqual([h["card_id"] for h in hits], [c.card_id for _, c in expected[:3]])
+        self.assertEqual(set(hits[0]["ranks"]), {"ppr", "lexical", "fts"})
+
+    def test_batch_ppr_matches_core_and_chunk_limit(self) -> None:
+        for i in range(402):
+            self.engine.cards.create_card(
+                "proj" if i < 400 else "infra", "fact", "graph", {},
+                ["infra_even" if i >= 400 else ("even" if i % 2 == 0 else "odd")],
+                [SourceSpan("graph", 1, 2)], card_id=f"node{i:03}", valid_from="2020-01-01",
+                updated_at=f"2020-01-{i % 28 + 1:02}",
+            )
+        self.engine.cards.link_cards("node000", "node001", weight=2.5)
+        self.engine.cards.link_cards("node000", "node400", weight=4)
+        self.engine.cards.revoke_card("node002")
+        for domain in (None, "proj", "infra", "life"):
+            projected = self.reranker.project_query_tags(self.engine, "", domain=domain, extra_tags=["EVEN", "missing"])
+            expected = self.engine.cards.recall_level1(domain, projected, top_k=401, as_of="2026-01-01")
+            with self.engine.db.read_connection() as conn:
+                previous = conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 400)
+                try:
+                    hits = self.reranker.hybrid_recall(self.engine, "", domain=domain, query_tags=["EVEN", "missing"],
+                                                      top_k=401, now_iso="2026-01-01")
+                finally:
+                    conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, previous)
+            self.assertEqual([h["card_id"] for h in hits], [c.card_id for c in expected])
 
     def test_zero_lexical_overlap_alias_recall_and_bigram_projection(self) -> None:
         t1 = self.engine.append_turn("ep_gpu", "user", "记录一下集群显卡配额阈值")

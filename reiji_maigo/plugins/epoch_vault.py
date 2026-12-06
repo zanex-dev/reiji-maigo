@@ -1013,47 +1013,39 @@ class EpochColdVault:
             raise ValueError("card_id must be a non-empty string")
         cid = card_id.strip()
 
-        hot_card = engine.cards.get_card(cid)
-        if hot_card is None:
+        with engine.db.read_connection() as hot_conn:
+            hot_row = hot_conn.execute(
+                "SELECT state_json FROM memory_cards WHERE card_id = ?", (cid,)
+            ).fetchone()
+        if hot_row is None:
             raise KeyError(f"Card not found in hot store: {cid!r}")
-
-        stub_epoch_id: str | None = None
-        stub_payload_sha: str | None = None
-        if hot_card.state.get(COLD_STUB_KEY) is True:
-            raw_ep = hot_card.state.get(COLD_EPOCH_ID_KEY)
-            raw_sha = hot_card.state.get(COLD_PAYLOAD_SHA256_KEY)
-            stub_epoch_id = str(raw_ep).strip() if raw_ep else None
-            stub_payload_sha = str(raw_sha).strip() if raw_sha else None
+        expected_state_json = hot_row["state_json"]
+        state = _safe_parse_json_dict(expected_state_json)
+        stub_epoch_id = state.get(COLD_EPOCH_ID_KEY)
+        stub_payload_sha = state.get(COLD_PAYLOAD_SHA256_KEY)
+        if (state.get(COLD_STUB_KEY) is not True
+                or not isinstance(stub_epoch_id, str) or not stub_epoch_id.strip()
+                or not isinstance(stub_payload_sha, str) or len(stub_payload_sha) != 64
+                or any(c not in "0123456789abcdef" for c in stub_payload_sha)):
+            raise EpochVerificationError(f"Card {cid!r} is not a valid cold stub")
 
         with self._lock:
             with self._connect_index() as idx_conn:
-                if stub_epoch_id is not None:
-                    ec_row = idx_conn.execute(
-                        """
-                        SELECT card_id, epoch_id, payload_sha256
-                        FROM epoch_cards
-                        WHERE card_id = ? AND epoch_id = ?
-                        """,
-                        (cid, stub_epoch_id),
-                    ).fetchone()
-                else:
-                    ec_row = idx_conn.execute(
-                        """
-                        SELECT card_id, epoch_id, payload_sha256
-                        FROM epoch_cards
-                        WHERE card_id = ?
-                        ORDER BY sealed_at DESC, epoch_id DESC
-                        LIMIT 1
-                        """,
-                        (cid,),
-                    ).fetchone()
+                ec_row = idx_conn.execute(
+                    """
+                    SELECT card_id, epoch_id, payload_sha256
+                    FROM epoch_cards
+                    WHERE card_id = ? AND epoch_id = ?
+                    """,
+                    (cid, stub_epoch_id),
+                ).fetchone()
 
                 if ec_row is None:
                     raise KeyError(f"Card {cid!r} not found in epoch cold vault index")
 
                 epoch_id = str(ec_row["epoch_id"])
                 index_payload_sha = str(ec_row["payload_sha256"])
-                if stub_payload_sha is not None and stub_payload_sha != index_payload_sha:
+                if stub_payload_sha != index_payload_sha:
                     raise EpochVerificationError(
                         f"Hot tombstone SHA-256 differs from cold index for {cid!r}"
                     )
@@ -1090,18 +1082,18 @@ class EpochColdVault:
                 raise EpochVerificationError(
                     f"Restored payload SHA-256 mismatch for {cid!r}"
                 )
-            if stub_payload_sha is not None and restored_sha != stub_payload_sha:
+            if restored_sha != stub_payload_sha:
                 raise EpochVerificationError(
                     f"Restored payload SHA-256 does not match hot tombstone for {cid!r}"
                 )
 
         ts = _utc_now_iso() if now_iso is None else str(now_iso)
-        with engine.db.transaction() as hot_conn:
-            hot_conn.execute(
+        with engine.db.transaction(immediate=True) as hot_conn:
+            cur = hot_conn.execute(
                 """
                 UPDATE memory_cards
                 SET state_json = ?, updated_at = ?
-                WHERE card_id = ?
+                WHERE card_id = ? AND state_json = ?
                 """,
                 (
                     json.dumps(
@@ -1112,8 +1104,11 @@ class EpochColdVault:
                     ),
                     ts,
                     cid,
+                    expected_state_json,
                 ),
             )
+            if cur.rowcount != 1:
+                raise EpochVerificationError(f"Card {cid!r} changed during restore")
 
         engine.seal_card(cid, now_iso=ts)
         engine.audit.append(

@@ -26,12 +26,14 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 import json
 import logging
+import math
 import re
 import unicodedata
 from typing import Any
 
-from reiji_maigo.cards.card_store import _is_effective_at, _parse_iso_utc
-from reiji_maigo.core.contracts import LOCKED_DOMAINS, MemoryCard, validate_domain
+from reiji_maigo.cards.card_store import _is_effective_at, _parse_iso_utc, _SHARED_TAG_EDGE_WEIGHT
+from reiji_maigo.cards.ppr import personalized_pagerank
+from reiji_maigo.core.contracts import LOCKED_DOMAINS, MemoryCard, SourceSpan, validate_domain
 from reiji_maigo.storage.tokenizer import _cjk_bigrams, tokenize_for_fts
 from reiji_maigo.swarm.runner import (
     CallableFlashRunner,
@@ -245,7 +247,7 @@ def _load_active_cards(engine: Any, *, domain: str | None = None) -> list[Memory
         if domain is None:
             rows = conn.execute(
                 """
-                SELECT card_id
+                SELECT *
                 FROM memory_cards
                 WHERE lifecycle_status = 'active'
                 ORDER BY updated_at DESC, card_id ASC
@@ -254,7 +256,7 @@ def _load_active_cards(engine: Any, *, domain: str | None = None) -> list[Memory
         else:
             rows = conn.execute(
                 """
-                SELECT card_id
+                SELECT *
                 FROM memory_cards
                 WHERE lifecycle_status = 'active' AND domain = ?
                 ORDER BY updated_at DESC, card_id ASC
@@ -262,12 +264,30 @@ def _load_active_cards(engine: Any, *, domain: str | None = None) -> list[Memory
                 (domain,),
             ).fetchall()
 
-    cards: list[MemoryCard] = []
-    for row in rows:
-        card = engine.cards.get_card(str(row["card_id"]))
-        if card is not None and card.lifecycle_status == "active":
-            cards.append(card)
-    return cards
+        tags: dict[str, list[str]] = {str(row["card_id"]): [] for row in rows}
+        ids = list(tags)
+        for start in range(0, len(ids), 400):
+            batch = ids[start:start + 400]
+            tag_rows = conn.execute(
+                f"SELECT ct.card_id, mt.canonical_name FROM card_tags ct "
+                f"JOIN memory_tags mt ON mt.tag_id = ct.tag_id "
+                f"WHERE ct.card_id IN ({','.join('?' for _ in batch)}) "
+                f"ORDER BY mt.canonical_name ASC", batch,
+            )
+            for tag_row in tag_rows:
+                tags[str(tag_row["card_id"])].append(str(tag_row["canonical_name"]))
+        return [MemoryCard(
+            card_id=str(row["card_id"]), domain=str(row["domain"]),
+            card_type=str(row["card_type"]), title=str(row["title"]),
+            state=dict(json.loads(row["state_json"] or "{}")),
+            lifecycle_status=str(row["lifecycle_status"]), valid_from=str(row["valid_from"]),
+            valid_to=None if row["valid_to"] is None else str(row["valid_to"]),
+            superseded_by=None if row["superseded_by"] is None else str(row["superseded_by"]),
+            tags=tuple(tags[str(row["card_id"])]),
+            spans=tuple(SourceSpan.from_dict(item) for item in json.loads(row["spans_json"] or "[]")),
+            foresight_note=str(row["foresight_note"] or ""),
+            foresight_until=None if row["foresight_until"] is None else str(row["foresight_until"]),
+        ) for row in rows]
 
 
 def _invoke_locked_runner(
@@ -754,9 +774,12 @@ class MemoRrfReranker:
         if (
             isinstance(expired_penalty, bool)
             or not isinstance(expired_penalty, (int, float))
+            or not math.isfinite(float(expired_penalty))
             or float(expired_penalty) < 0.0
         ):
-            raise ValueError("expired_penalty must be a non-negative number")
+            raise ValueError("expired_penalty must be a finite non-negative number")
+        if now_iso is not None and not isinstance(now_iso, str):
+            raise TypeError("now_iso must be a string")
         if top_k == 0:
             return []
 
@@ -781,17 +804,52 @@ class MemoRrfReranker:
         # Channel 1: Level-1 PPR rank over projected controlled tags.
         ppr_ranks: dict[str, int] = {}
         if projected_tags:
-            ppr_limit = max(len(active_by_id), top_k * 4, 20)
-            ppr_cards = engine.cards.recall_level1(
-                domain,
-                projected_tags,
-                min_tag_hits=1,
-                top_k=ppr_limit,
-                as_of=effective_now,
-            )
-            for rank, card in enumerate(ppr_cards, start=1):
-                if card.card_id in active_by_id and card.card_id not in ppr_ranks:
-                    ppr_ranks[card.card_id] = rank
+            # Match recall_level1's graph/ranking, reusing the already loaded cards.
+            tag_to_cards: dict[int, list[str]] = {}
+            domain_sql = " AND mc.domain = ?" if domain is not None else ""
+            params = (domain,) if domain is not None else ()
+            with engine.db.read_connection() as conn:
+                query_ids = set(engine.cards._resolve_query_tag_ids(conn, domain, projected_tags))
+                core_rows = conn.execute(
+                    "SELECT * FROM memory_cards mc WHERE mc.lifecycle_status = 'active'" + domain_sql, params,
+                ).fetchall()
+                active_ids = set({str(r["card_id"]): r for r in core_rows if str(r["card_id"]) in active_by_id}.keys())
+                card_to_tags = {cid: set() for cid in active_ids}
+                for row in conn.execute(
+                    "SELECT ct.card_id, ct.tag_id FROM card_tags ct "
+                    "JOIN memory_cards mc ON mc.card_id = ct.card_id "
+                    "WHERE mc.lifecycle_status = 'active'" + domain_sql, params,
+                ):
+                    cid, tid = str(row["card_id"]), int(row["tag_id"])
+                    if cid in card_to_tags:
+                        card_to_tags[cid].add(tid)
+                        tag_to_cards.setdefault(tid, []).append(cid)
+                hits = {cid: len(tids & query_ids) for cid, tids in card_to_tags.items()}
+                seeds = {cid: float(n) for cid, n in hits.items() if n}
+                adj: dict[str, dict[str, float]] = {cid: {} for cid in active_ids}
+                if seeds:
+                    for row in conn.execute(
+                        "SELECT cl.src_card_id, cl.dst_card_id, cl.weight FROM card_links cl "
+                        "JOIN memory_cards src ON src.card_id = cl.src_card_id "
+                        "JOIN memory_cards dst ON dst.card_id = cl.dst_card_id "
+                        "WHERE src.lifecycle_status = 'active' AND dst.lifecycle_status = 'active'"
+                        + (" AND src.domain = ? AND dst.domain = ?" if domain is not None else ""), params * 2,
+                    ):
+                        src, dst, w = str(row["src_card_id"]), str(row["dst_card_id"]), float(row["weight"])
+                        if src != dst and w > 0.0 and src in adj and dst in adj:
+                            adj[src][dst] = adj[src].get(dst, 0.0) + w
+            if seeds:
+                for cids in tag_to_cards.values():
+                    for i, src in enumerate(cids):
+                        for dst in cids[i + 1:]:
+                            adj[src][dst] = adj[src].get(dst, 0.0) + _SHARED_TAG_EDGE_WEIGHT
+                            adj[dst][src] = adj[dst].get(src, 0.0) + _SHARED_TAG_EDGE_WEIGHT
+                scores = personalized_pagerank(adj, seeds, damping=0.85, iters=12)
+                ranked = [c for c in active_list if c.card_id in seeds or scores.get(c.card_id, 0.0) > 0.0]
+                # active_list already breaks ties by updated_at DESC, card_id ASC.
+                ranked.sort(key=lambda c: (hits[c.card_id] / len(query_ids) + scores.get(c.card_id, 0.0),
+                                           hits[c.card_id], scores.get(c.card_id, 0.0)), reverse=True)
+                ppr_ranks = {c.card_id: rank for rank, c in enumerate(ranked, start=1)}
 
         # Channel 2: Active card title / state / foresight / tag CJK-Bigram lexical rank.
         lexical_ranks: dict[str, int] = {}
