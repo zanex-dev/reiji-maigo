@@ -253,6 +253,21 @@ class TestRound4EpochVaultStep4RecheckAndCAS(unittest.TestCase):
 
 
 class TestRound4SupersedeCardCAS(unittest.TestCase):
+    def test_stale_active_replacement_cannot_revive_inactive_card(self) -> None:
+        for status in ('revoked', 'superseded'):
+            with self.subTest(status=status):
+                old, replacement = [self.engine.cards.create_card(
+                    'proj', 'fact', name, {}, ['audit'], [SourceSpan('ep-sup', self.t1, self.t1)]
+                ) for name in ('old', 'replacement')]
+                if status == 'revoked':
+                    self.engine.cards.revoke_card(replacement.card_id)
+                else:
+                    self.engine.cards.supersede_card(replacement.card_id, _make_card('successor'))
+                with self.assertRaises(ValueError):
+                    self.engine.cards.supersede_card(old.card_id, replacement)
+                self.assertEqual(self.engine.cards.get_card(old.card_id), old)
+                self.assertEqual(self.engine.cards.get_card(replacement.card_id).lifecycle_status, status)
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)

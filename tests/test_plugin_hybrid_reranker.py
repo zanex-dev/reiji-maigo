@@ -217,6 +217,29 @@ class HybridRerankerPluginTests(unittest.TestCase):
         self.assertAlmostEqual(top["base_rrf_score"], expected_rrf, places=9)
         self.assertAlmostEqual(top["score"], expected_rrf, places=9)
 
+    def test_validity_filters_all_channels_before_top_k_and_preserves_historical_ppr(self) -> None:
+        tid = self.engine.append_turn("ep_time", "user", "needle")
+        for cid, start, end in (
+            ("a_expired", "2000-01-01", "2020-01-01"),
+            ("b_future", "2020-01-02", None),
+            ("current", "2020-01-01", None),
+        ):
+            self.engine.cards.create_card(
+                "proj", "fact", "needle", {}, ["time"], [SourceSpan("ep_time", tid, tid)],
+                card_id=cid, valid_from=start, valid_to=end,
+            )
+        hits = self.reranker.hybrid_recall(
+            self.engine, "needle", query_tags=["time"], top_k=1,
+            now_iso="2020-01-01T08:00:00+08:00",
+        )
+        self.assertEqual([hit["card_id"] for hit in hits], ["current"])
+        self.assertEqual(hits[0]["ranks"], {"ppr": 1, "lexical": 1, "fts": 1})
+        historical = self.reranker.hybrid_recall(
+            self.engine, "", query_tags=["time"], now_iso="2010-01-01T00:00:00Z",
+        )
+        self.assertEqual([(hit["card_id"], hit["ranks"]) for hit in historical],
+                         [("a_expired", {"ppr": 1})])
+
     def test_foresight_inspection_sweep_and_expired_penalty_demotion(self) -> None:
         t1 = self.engine.append_turn("ep_plan", "user", "部署窗口排期记录")
         self.engine.cards.register_or_resolve_tag("proj", "部署窗口")
@@ -231,6 +254,7 @@ class HybridRerankerPluginTests(unittest.TestCase):
             spans=[SourceSpan("ep_plan", t1, t1)],
             foresight_note="仅本周有效",
             foresight_until="2026-01-10T00:00:00Z",
+            valid_from="2026-01-01T00:00:00Z",
         )
         fresh_card = self.engine.cards.create_card(
             card_id="card_02_fresh",
@@ -242,6 +266,7 @@ class HybridRerankerPluginTests(unittest.TestCase):
             spans=[SourceSpan("ep_plan", t1, t1)],
             foresight_note="下月前有效",
             foresight_until="2026-12-31T23:59:59Z",
+            valid_from="2026-01-01T00:00:00Z",
         )
         revoked_expired = self.engine.cards.create_card(
             card_id="card_03_revoked",
@@ -252,6 +277,7 @@ class HybridRerankerPluginTests(unittest.TestCase):
             tags=["部署窗口"],
             spans=[SourceSpan("ep_plan", t1, t1)],
             foresight_until="2025-01-01T00:00:00Z",
+            valid_from="2024-01-01T00:00:00Z",
         )
         self.engine.cards.revoke_card(revoked_expired.card_id)
 
@@ -355,6 +381,7 @@ class HybridRerankerPluginTests(unittest.TestCase):
             tags=["cache_ttl"],
             spans=[SourceSpan("ep_cli", t1, t1)],
             foresight_until="2026-01-01T00:00:00Z",
+            valid_from="2025-01-01T00:00:00Z",
         )
 
         parser = build_parser(plugin_commands=self.engine.kernel.cli_commands)

@@ -30,6 +30,7 @@ import re
 import unicodedata
 from typing import Any
 
+from reiji_maigo.cards.card_store import _is_effective_at, _parse_iso_utc
 from reiji_maigo.core.contracts import LOCKED_DOMAINS, MemoryCard, validate_domain
 from reiji_maigo.storage.tokenizer import _cjk_bigrams, tokenize_for_fts
 from reiji_maigo.swarm.runner import (
@@ -759,7 +760,12 @@ class MemoRrfReranker:
         if top_k == 0:
             return []
 
-        active_list = _load_active_cards(engine, domain=domain)
+        effective_now = _utc_now_iso() if now_iso is None else now_iso
+        effective_as_of = _parse_iso_utc(effective_now)
+        active_list = [
+            card for card in _load_active_cards(engine, domain=domain)
+            if _is_effective_at(card.valid_from, card.valid_to, effective_as_of)
+        ]
         if not active_list:
             return []
         active_by_id: dict[str, MemoryCard] = {card.card_id: card for card in active_list}
@@ -781,6 +787,7 @@ class MemoRrfReranker:
                 projected_tags,
                 min_tag_hits=1,
                 top_k=ppr_limit,
+                as_of=effective_now,
             )
             for rank, card in enumerate(ppr_cards, start=1):
                 if card.card_id in active_by_id and card.card_id not in ppr_ranks:
@@ -842,7 +849,6 @@ class MemoRrfReranker:
         if not candidate_ids:
             return []
 
-        effective_now = _utc_now_iso() if now_iso is None else str(now_iso)
         penalty = float(expired_penalty)
         fused: list[dict[str, Any]] = []
 

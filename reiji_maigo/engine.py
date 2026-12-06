@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 import json
 import logging
 from pathlib import Path
 import secrets
+import threading
 from typing import Any
 import uuid
 
-from reiji_maigo.cards.card_store import CardStore
+from reiji_maigo.cards.card_store import CardStore, _is_effective_at, _parse_iso_utc
 from reiji_maigo.core.contracts import MemoryCard, PoolEvent, SourceSpan
 from reiji_maigo.core.kernel import ReijiKernel
 from reiji_maigo.pool.active_pool import ActivePool, OFF_POOL_STATUSES, VALID_SCOPES
@@ -182,6 +184,7 @@ class ReijiMemoryEngine:
                 self.vault = SecretVault(self.home / DEFAULT_VAULT_FILENAME)
 
             self._credited_card_ids: set[str] = set()
+            self._roi_credit_lock = threading.Lock()
 
             if signing_key is not None:
                 if not isinstance(signing_key, (bytes, bytearray)) or not signing_key:
@@ -261,51 +264,51 @@ class ReijiMemoryEngine:
         if not isinstance(state, dict):
             raise TypeError("state must be a dict[str, Any]")
 
-        ev = self.pool.get_event(event_id)
-        if ev is None:
-            raise KeyError(f"PoolEvent not found: {event_id!r}")
-        if ev.status in OFF_POOL_STATUSES:
-            raise ValueError(
-                f"PoolEvent {event_id!r} is already off-pool (status={ev.status!r}) and cannot be archived again"
+        with self.db.transaction(immediate=True):
+            ev = self.pool.get_event(event_id)
+            if ev is None:
+                raise KeyError(f"PoolEvent not found: {event_id!r}")
+            if ev.status in OFF_POOL_STATUSES:
+                raise ValueError(
+                    f"PoolEvent {event_id!r} is already off-pool (status={ev.status!r}) and cannot be archived again"
+                )
+            if not ev.spans:
+                raise ValueError(f"PoolEvent {event_id!r} has no bound SourceSpan")
+
+            ts = _utc_now_iso() if now_iso is None else str(now_iso)
+            merged_state: dict[str, Any] = dict(state)
+
+            if hibernate:
+                resolved_card_type = card_type or HIBERNATED_CARD_TYPE
+                merged_state["pool_state"] = "hibernated"
+                merged_state["hibernated"] = True
+            else:
+                resolved_card_type = card_type or ARCHIVED_CARD_TYPE
+                merged_state.setdefault("pool_state", "archived")
+                merged_state.setdefault("hibernated", False)
+
+            merged_state.setdefault("source_event_id", ev.event_id)
+            merged_state.setdefault("source_scope", ev.scope)
+            merged_state.setdefault("source_status", ev.status)
+            merged_state.setdefault("checkpoint_summary", ev.checkpoint_summary)
+            merged_state.setdefault("steps", list(ev.steps))
+            merged_state.setdefault("hit_count", ev.hit_count)
+
+            card = self.cards.create_card(
+                domain=domain,
+                card_type=resolved_card_type,
+                title=title.strip() if isinstance(title, str) and title.strip() else ev.title,
+                state=merged_state,
+                tags=tags,
+                spans=ev.spans,
+                foresight_note=foresight_note,
+                foresight_until=foresight_until,
+                valid_from=ts,
+                created_at=ts,
+                updated_at=ts,
             )
-        if not ev.spans:
-            raise ValueError(f"PoolEvent {event_id!r} has no bound SourceSpan")
 
-        ts = _utc_now_iso() if now_iso is None else str(now_iso)
-        merged_state: dict[str, Any] = dict(state)
-
-        if hibernate:
-            resolved_card_type = card_type or HIBERNATED_CARD_TYPE
-            merged_state["pool_state"] = "hibernated"
-            merged_state["hibernated"] = True
-        else:
-            resolved_card_type = card_type or ARCHIVED_CARD_TYPE
-            merged_state.setdefault("pool_state", "archived")
-            merged_state.setdefault("hibernated", False)
-
-        merged_state.setdefault("source_event_id", ev.event_id)
-        merged_state.setdefault("source_scope", ev.scope)
-        merged_state.setdefault("source_status", ev.status)
-        merged_state.setdefault("checkpoint_summary", ev.checkpoint_summary)
-        merged_state.setdefault("steps", list(ev.steps))
-        merged_state.setdefault("hit_count", ev.hit_count)
-
-        card = self.cards.create_card(
-            domain=domain,
-            card_type=resolved_card_type,
-            title=title.strip() if isinstance(title, str) and title.strip() else ev.title,
-            state=merged_state,
-            tags=tags,
-            spans=ev.spans,
-            foresight_note=foresight_note,
-            foresight_until=foresight_until,
-            valid_from=ts,
-            created_at=ts,
-            updated_at=ts,
-        )
-
-        target_pool_status = "hibernated" if hibernate else "archived"
-        self.pool.update_status(event_id, target_pool_status, now_iso=ts)
+            self.pool.update_status(event_id, "hibernated" if hibernate else "archived", now_iso=ts)
 
         self.kernel.hooks.emit(
             "pool.archived",
@@ -338,86 +341,67 @@ class ReijiMemoryEngine:
         if not isinstance(span, SourceSpan):
             raise TypeError("span must be a SourceSpan")
 
-        card = self.cards.get_card(card_id)
-        if card is None:
-            raise KeyError(f"Card not found: {card_id!r}")
-        if card.lifecycle_status != "active":
-            raise ValueError(
-                f"Cannot wake non-active card {card_id!r} (status={card.lifecycle_status!r})"
+        with self.db.transaction(immediate=True):
+            card = self.cards.get_card(card_id)
+            if card is None:
+                raise KeyError(f"Card not found: {card_id!r}")
+            if card.lifecycle_status != "active":
+                raise ValueError(
+                    f"Cannot wake non-active card {card_id!r} (status={card.lifecycle_status!r})"
+                )
+
+            if not (
+                bool(card.state.get("hibernated"))
+                or card.state.get("pool_state") == "hibernated"
+                or card.card_type == HIBERNATED_CARD_TYPE
+            ):
+                raise ValueError(f"Card {card_id!r} is not marked as hibernated")
+
+            ts = _utc_now_iso() if now_iso is None else str(now_iso)
+            source_event_id = card.state.get("source_event_id")
+            existing: PoolEvent | None = (
+                self.pool.get_event(str(source_event_id))
+                if isinstance(source_event_id, str) and source_event_id.strip()
+                else None
             )
 
-        is_hibernated = (
-            bool(card.state.get("hibernated"))
-            or card.state.get("pool_state") == "hibernated"
-            or card.card_type == HIBERNATED_CARD_TYPE
-        )
-        if not is_hibernated:
-            raise ValueError(f"Card {card_id!r} is not marked as hibernated")
-
-        ts = _utc_now_iso() if now_iso is None else str(now_iso)
-        source_event_id = card.state.get("source_event_id")
-        existing: PoolEvent | None = (
-            self.pool.get_event(str(source_event_id))
-            if isinstance(source_event_id, str) and source_event_id.strip()
-            else None
-        )
-
-        if existing is not None:
-            woken = self.pool.append_step(
-                existing.event_id,
-                new_step.strip(),
-                span,
-                status="active",
-                now_iso=ts,
-            )
-            merged_spans = _merge_spans_lossless(woken.spans, card.spans)
-            if merged_spans != woken.spans:
+            if existing is not None:
+                woken = self.pool.append_step(
+                    existing.event_id,
+                    new_step.strip(),
+                    span,
+                    status="active",
+                    now_iso=ts,
+                )
+                merged_spans = _merge_spans_lossless(woken.spans, card.spans)
+                if merged_spans != woken.spans:
+                    woken = self._persist_pool_event(replace(woken, spans=merged_spans))
+            else:
+                raw_scope = scope or str(card.state.get("source_scope") or "quest")
+                prior_steps_raw = card.state.get("steps")
+                prior_steps = (
+                    tuple(str(s) for s in prior_steps_raw if isinstance(s, str) and s.strip())
+                    if isinstance(prior_steps_raw, list)
+                    else ()
+                )
+                raw_hits = card.state.get("hit_count", 0)
                 woken = self._persist_pool_event(
                     PoolEvent(
-                        event_id=woken.event_id,
-                        title=woken.title,
-                        scope=woken.scope,
-                        status=woken.status,
-                        steps=woken.steps,
-                        checkpoint_summary=woken.checkpoint_summary,
-                        spans=merged_spans,
-                        hit_count=woken.hit_count,
-                        created_at=woken.created_at,
-                        last_touched_at=woken.last_touched_at,
-                        dormant_nights=woken.dormant_nights,
+                        event_id=f"ev_{uuid.uuid4().hex[:12]}",
+                        title=card.title,
+                        scope=raw_scope if raw_scope in VALID_SCOPES else "quest",
+                        status="active",
+                        steps=prior_steps + (new_step.strip(),),
+                        checkpoint_summary=str(card.state.get("checkpoint_summary") or ""),
+                        spans=_merge_spans_lossless(card.spans, (span,)),
+                        hit_count=int(raw_hits) + 1 if isinstance(raw_hits, int) and raw_hits >= 0 else 1,
+                        created_at=card.valid_from or ts,
+                        last_touched_at=ts,
                     )
                 )
-        else:
-            raw_scope = scope or str(card.state.get("source_scope") or "quest")
-            resolved_scope = raw_scope if raw_scope in VALID_SCOPES else "quest"
-            prior_steps_raw = card.state.get("steps")
-            prior_steps = (
-                tuple(str(s) for s in prior_steps_raw if isinstance(s, str) and s.strip())
-                if isinstance(prior_steps_raw, list)
-                else ()
-            )
-            prior_summary = str(card.state.get("checkpoint_summary") or "")
-            raw_hits = card.state.get("hit_count", 0)
-            prior_hits = int(raw_hits) if isinstance(raw_hits, int) and raw_hits >= 0 else 0
-            merged_spans = _merge_spans_lossless(card.spans, (span,))
-            woken = self._persist_pool_event(
-                PoolEvent(
-                    event_id=f"ev_{uuid.uuid4().hex[:12]}",
-                    title=card.title,
-                    scope=resolved_scope,
-                    status="active",
-                    steps=prior_steps + (new_step.strip(),),
-                    checkpoint_summary=prior_summary,
-                    spans=merged_spans,
-                    hit_count=prior_hits + 1,
-                    created_at=card.valid_from or ts,
-                    last_touched_at=ts,
-                    dormant_nights=0,
-                )
-            )
 
-        if deactivate_card:
-            self.cards.revoke_card(card_id, now_iso=ts)
+            if deactivate_card:
+                self.cards.revoke_card(card_id, now_iso=ts)
 
         self.kernel.hooks.emit(
             "card.woken",
@@ -749,9 +733,7 @@ class ReijiMemoryEngine:
 
         from reiji_maigo.pool.active_pool import estimate_tokens
 
-        saved_tokens = 0
-        newly_credited: list[str] = []
-        seen_in_batch: set[str] = set()
+        newly_credited: dict[str, int] = {}
 
         for item in items:
             candidate = (
@@ -776,11 +758,10 @@ class ReijiMemoryEngine:
                 continue
             if lifecycle != "active":
                 continue
-            if card_id in self._credited_card_ids or card_id in seen_in_batch:
+            if card_id in newly_credited:
                 continue
 
-            seen_in_batch.add(card_id)
-            newly_credited.append(card_id)
+            newly_credited[card_id] = 0
 
             raw_tokens = 0
             try:
@@ -820,30 +801,30 @@ class ReijiMemoryEngine:
                 else:
                     state_text = str(state_val or "")
                 state_tokens = estimate_tokens(state_text)
-                net_saved = raw_tokens - state_tokens
-                if net_saved > 0:
-                    saved_tokens += net_saved
+                newly_credited[card_id] = max(raw_tokens - state_tokens, 0)
             else:
-                saved_tokens += 180
+                newly_credited[card_id] = 180
 
+        with self._roi_credit_lock:
+            newly_credited = {cid: tokens for cid, tokens in newly_credited.items()
+                              if tokens > 0 and cid not in self._credited_card_ids}
+            self._credited_card_ids.update(newly_credited)
         if not newly_credited:
             return
-        self._credited_card_ids.update(newly_credited)
 
-        if saved_tokens <= 0:
-            return
-
-        hooks = getattr(self.kernel, "hooks", None)
-        emit = getattr(hooks, "emit", None)
-        if callable(emit):
-            emit(
+        try:
+            self.kernel.hooks.emit(
                 "roi.window_saved",
                 {
                     "db": self.db,
                     "episode_id": f"recall:{source}",
-                    "saved_tokens": int(saved_tokens),
+                    "saved_tokens": sum(newly_credited.values()),
                 },
             )
+        except BaseException:
+            with self._roi_credit_lock:
+                self._credited_card_ids.difference_update(newly_credited)
+            raise
 
     def recall_cards(
         self,
@@ -853,12 +834,14 @@ class ReijiMemoryEngine:
         min_tag_hits: int = 1,
         top_k: int = 3,
         record_saving: bool = True,
+        as_of: str | None = None,
     ) -> list[MemoryCard]:
         results = self.cards.recall_level1(
             domain,
             query_tags,
             min_tag_hits=min_tag_hits,
             top_k=top_k,
+            as_of=as_of,
         )
         if results and record_saving:
             self._emit_recall_saving(results, source="recall_cards")
@@ -875,6 +858,7 @@ class ReijiMemoryEngine:
         record_saving: bool = True,
     ) -> Any:
         """Delegate hybrid recall to the active ``reranker`` provider, falling back to ``recall_cards``."""
+        effective_as_of = datetime.now(UTC) if now_iso is None else _parse_iso_utc(now_iso)
         reranker = None
         get_provider = getattr(self.kernel, "get_provider", None)
         if callable(get_provider):
@@ -894,6 +878,8 @@ class ReijiMemoryEngine:
         tag_tuple = tuple(query_tags)
         if reranker is not None:
             fn = getattr(reranker, "hybrid_recall", None)
+            if not callable(fn):
+                fn = reranker
             if callable(fn):
                 results = fn(
                     self,
@@ -901,20 +887,23 @@ class ReijiMemoryEngine:
                     domain=domain,
                     query_tags=tag_tuple,
                     top_k=top_k,
-                    now_iso=now_iso,
+                    now_iso=effective_as_of.isoformat(),
                 )
-                if results and record_saving:
-                    self._emit_recall_saving(results, source="hybrid_recall")
-                return results
-            if callable(reranker):
-                results = reranker(
-                    self,
-                    query,
-                    domain=domain,
-                    query_tags=tag_tuple,
-                    top_k=top_k,
-                    now_iso=now_iso,
-                )
+                key = next((k for k in ("cards", "results", "items")
+                            if isinstance(results, Mapping) and isinstance(results.get(k), (list, tuple))), None)
+                items = results[key] if key else results
+                valid_results = []
+                for item in items if isinstance(items, (list, tuple)) else (items,):
+                    card = item["card"] if isinstance(item, Mapping) and item.get("card") is not None else item
+                    if isinstance(card, Mapping) and isinstance(cid := card.get("card_id"), str) and cid.strip():
+                        card = self.cards.get_card(cid)
+                    if (isinstance(card, MemoryCard) and card.lifecycle_status == "active"
+                            and _is_effective_at(card.valid_from, card.valid_to, effective_as_of)):
+                        valid_results.append(item)
+                if (key or isinstance(results, (list, tuple, MemoryCard))
+                        or isinstance(results, Mapping) and ("card_id" in results or "card" in results)):
+                    filtered = type(items)(valid_results) if isinstance(items, (list, tuple)) else next(iter(valid_results), None)
+                    results = {**results, key: filtered} if key else filtered
                 if results and record_saving:
                     self._emit_recall_saving(results, source="hybrid_recall")
                 return results
@@ -948,6 +937,7 @@ class ReijiMemoryEngine:
                 min_tag_hits=1,
                 top_k=top_k,
                 record_saving=False,
+                as_of=effective_as_of.isoformat(),
             )
             for card in tag_hits:
                 c_id = getattr(card, "card_id", None)
@@ -989,6 +979,7 @@ class ReijiMemoryEngine:
                     """
                     SELECT
                         c.card_id,
+                        c.valid_from, c.valid_to,
                         c.title,
                         c.state_json,
                         c.spans_json,
@@ -1008,6 +999,8 @@ class ReijiMemoryEngine:
 
             scored: list[tuple[float, str, str]] = []
             for row in active_rows:
+                if not _is_effective_at(row["valid_from"], row["valid_to"], effective_as_of):
+                    continue
                 card_id = str(row["card_id"])
                 if card_id in seen_ids:
                     continue

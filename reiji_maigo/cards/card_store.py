@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 import json
+import math
 import re
 import sqlite3
 from typing import Any
@@ -21,6 +22,18 @@ _WHITESPACE_RE = re.compile(r"\s+")
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _parse_iso_utc(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def _is_effective_at(valid_from: str, valid_to: str | None, as_of: datetime) -> bool:
+    try:
+        return _parse_iso_utc(valid_from) <= as_of and (valid_to is None or as_of < _parse_iso_utc(valid_to))
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return False  # Exclude malformed legacy intervals from recall.
 
 
 def _normalize_tag(raw_tag: str) -> str:
@@ -313,6 +326,9 @@ class CardStore:
             )
         valid_from = str(kw["valid_from"]) if kw.get("valid_from") is not None else now
         valid_to = None if kw.get("valid_to") is None else str(kw["valid_to"])
+        parsed_valid_from = _parse_iso_utc(valid_from)
+        if valid_to is not None and parsed_valid_from > _parse_iso_utc(valid_to):
+            raise ValueError("valid_from must not be later than valid_to")
         superseded_by = None if kw.get("superseded_by") is None else str(kw["superseded_by"])
         foresight_note = str(kw.get("foresight_note", ""))
         foresight_until = None if kw.get("foresight_until") is None else str(kw["foresight_until"])
@@ -506,9 +522,11 @@ class CardStore:
                 raise KeyError(f"Card not found: {old_card_id}")
 
             existing_new = conn.execute(
-                "SELECT card_id FROM memory_cards WHERE card_id = ?",
+                "SELECT card_id, lifecycle_status FROM memory_cards WHERE card_id = ?",
                 (new_card.card_id,),
             ).fetchone()
+            if existing_new is not None and existing_new["lifecycle_status"] != "active":
+                raise ValueError("Stored replacement MemoryCard must have lifecycle_status='active'")
             if existing_new is None:
                 resolved_tags = self._resolve_and_dedup_tags_in_tx(
                     conn, new_card.domain, new_card.tags
@@ -599,7 +617,7 @@ class CardStore:
             raise ValueError("Self-loop card links are not allowed")
         if not isinstance(relation, str) or not relation.strip():
             raise ValueError("relation must be a non-empty string")
-        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or float(weight) <= 0.0:
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(float(weight)) or float(weight) <= 0.0:
             raise ValueError("weight must be a positive number")
 
         now = _utc_now_iso()
@@ -641,6 +659,7 @@ class CardStore:
         *,
         min_tag_hits: int = 1,
         top_k: int = 3,
+        as_of: str | None = None,
     ) -> list[MemoryCard]:
         """Level-1 index recall: active cards only, fusing controlled tag hits with PPR diffusion."""
         if domain is not None:
@@ -651,6 +670,7 @@ class CardStore:
             raise ValueError("top_k must be a non-negative int")
         if top_k == 0:
             return []
+        effective_as_of = datetime.now(UTC) if as_of is None else _parse_iso_utc(as_of)
 
         with self._db.read_connection() as conn:
             query_tag_ids = self._resolve_query_tag_ids(conn, domain, query_tags)
@@ -678,6 +698,7 @@ class CardStore:
 
             active_by_id: dict[str, sqlite3.Row] = {
                 str(row["card_id"]): row for row in active_rows
+                if _is_effective_at(row["valid_from"], row["valid_to"], effective_as_of)
             }
             active_ids = set(active_by_id.keys())
 

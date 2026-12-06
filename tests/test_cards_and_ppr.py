@@ -10,6 +10,17 @@ from reiji_maigo.storage.sqlite_engine import ReijiDatabase
 
 
 class TestPersonalizedPageRank(unittest.TestCase):
+    def test_nonfinite_weights_and_overflow_are_rejected(self) -> None:
+        for value in (float('inf'), float('-inf'), float('nan')):
+            for kwargs in ({'seeds': {'A': value}}, {'adj': {'A': {'B': value}}}):
+                with self.subTest(value=value, kwargs=kwargs), self.assertRaises(ValueError):
+                    personalized_pagerank(**({'adj': {}, 'seeds': {'A': 1.0}} | kwargs))
+        for adj, seeds in (({}, {'A': 1e308, 'B': 1e308}),
+                           ({'A': {'B': 1e308, 'C': 1e308}}, {'A': 1.0}),
+                           ({'A': {'B': float('nan')}}, {})):
+            with self.subTest(adj=adj, seeds=seeds), self.assertRaises(ValueError):
+                personalized_pagerank(adj, seeds)
+
     def test_two_hop_diffusion_and_mass_conservation(self) -> None:
         # Directed chain A -> B -> C (dangling C teleports back to seed A):
         # stationary ratios satisfy r(B) = damping * r(A), r(C) = damping^2 * r(A).
@@ -58,6 +69,32 @@ class TestPersonalizedPageRank(unittest.TestCase):
 
 
 class TestCardStoreAndThreeLevelRecall(unittest.TestCase):
+    def test_validity_intervals_and_recall_boundaries(self) -> None:
+        span = SourceSpan('ep-time', 1, 1)
+        for start, end in (('2030-01-01', '2020-01-01'), ('bad', None),
+                           ('2020-01-01', 'bad'), ('', None), ('2020-01-01', '')):
+            with self.subTest(start=start, end=end), self.assertRaises(ValueError):
+                self.store.create_card('proj', 'fact', 'invalid', {}, ['time'], [span],
+                                       valid_from=start, valid_to=end)
+        for cid, start, end in (('current', '2020-01-01T08:00:00+08:00', None),
+                                ('future', '2999-01-01T00:00:00Z', None),
+                                ('expired', '2000-01-01T00:00:00', '2020-01-01T00:00:00Z')):
+            self.store.create_card('proj', 'fact', cid, {}, ['time'], [span],
+                                   card_id=cid, valid_from=start, valid_to=end)
+        self.store.link_cards('current', 'future')
+        self.store.link_cards('current', 'expired')
+        self.assertEqual([c.card_id for c in self.store.recall_level1(None, ['time'])], ['current'])
+        self.assertEqual([c.card_id for c in self.store.recall_level1('proj', ['time'],
+                         as_of='2019-12-31T23:59:59Z')], ['expired'])
+        self.assertEqual([c.card_id for c in self.store.recall_level1('proj', ['time'],
+                         as_of='2020-01-01T00:00:00')], ['current'])
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE memory_cards SET valid_from = 'bad' WHERE card_id = 'current'")
+        self.assertEqual(self.store.recall_level1('proj', ['time']), [])
+        for value in (float('inf'), float('nan'), float('-inf'), True, '1'):
+            with self.subTest(weight=value), self.assertRaises(ValueError):
+                self.store.link_cards('current', 'future', weight=value)
+
     def setUp(self) -> None:
         self.db = ReijiDatabase(":memory:")
         self.store = CardStore(self.db)

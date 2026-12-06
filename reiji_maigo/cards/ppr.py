@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import math
 
 
 def personalized_pagerank(
@@ -25,7 +26,7 @@ def personalized_pagerank(
     """
     if isinstance(damping, bool) or not isinstance(damping, (int, float)):
         raise TypeError("damping must be a float in [0.0, 1.0]")
-    if not (0.0 <= float(damping) <= 1.0):
+    if not math.isfinite(damping) or not (0.0 <= float(damping) <= 1.0):
         raise ValueError("damping must be within [0.0, 1.0]")
     if isinstance(iters, bool) or not isinstance(iters, int) or iters < 0:
         raise ValueError("iters must be a non-negative int")
@@ -39,21 +40,17 @@ def personalized_pagerank(
         if isinstance(raw_weight, bool) or not isinstance(raw_weight, (int, float)):
             raise TypeError(f"Seed weight for {node!r} must be numeric")
         weight = float(raw_weight)
-        if weight < 0.0:
-            raise ValueError(f"Seed weight for {node!r} must be non-negative")
+        if not math.isfinite(weight) or weight < 0.0:
+            raise ValueError(f"Seed weight for {node!r} must be finite and non-negative")
         if weight > 0.0:
             clean_seeds[node] = weight
             seed_total += weight
 
-    if seed_total <= 0.0:
-        return {}
-
-    personalization: dict[str, float] = {
-        node: weight / seed_total for node, weight in clean_seeds.items()
-    }
+    if not math.isfinite(seed_total):
+        raise ValueError("Seed weight total must be finite")
 
     # Collect full node set and validate positive outgoing transitions.
-    nodes: set[str] = set(personalization.keys())
+    nodes: set[str] = set(clean_seeds)
     pos_adj: dict[str, list[tuple[str, float]]] = {}
     out_sums: dict[str, float] = {}
 
@@ -68,15 +65,22 @@ def personalized_pagerank(
             if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)):
                 raise TypeError(f"Edge weight ({src!r} -> {dst!r}) must be numeric")
             w = float(raw_w)
-            if w < 0.0:
-                raise ValueError(f"Edge weight ({src!r} -> {dst!r}) must be non-negative")
+            if not math.isfinite(w) or w < 0.0:
+                raise ValueError(f"Edge weight ({src!r} -> {dst!r}) must be finite and non-negative")
             if w > 0.0:
                 edges.append((dst, w))
                 total_w += w
+        if not math.isfinite(total_w):
+            raise ValueError(f"Outgoing weight total for {src!r} must be finite")
         if total_w > 0.0:
             pos_adj[src] = edges
             out_sums[src] = total_w
 
+    if seed_total <= 0.0:
+        return {}
+    personalization: dict[str, float] = {
+        node: weight / seed_total for node, weight in clean_seeds.items()
+    }
     dangling_nodes: list[str] = [node for node in nodes if node not in out_sums]
 
     rank: dict[str, float] = {node: personalization.get(node, 0.0) for node in nodes}

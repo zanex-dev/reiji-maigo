@@ -27,6 +27,42 @@ _SEVEN_DECIMAL_RE = re.compile(r"^-?\d+\.\d{7}$")
 
 
 class TestRoiLedgerPlugin(unittest.TestCase):
+    def test_concurrent_recall_credits_card_once_and_failed_credit_can_retry(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from unittest.mock import patch
+        from reiji_maigo.core.contracts import SourceSpan
+        from reiji_maigo.engine import ReijiMemoryEngine
+
+        with ReijiMemoryEngine(db_path=':memory:', load_plugins=False) as engine:
+            RoiLedgerPlugin().register_hooks(engine.kernel)
+            card = engine.cards.create_card('proj', 'fact', 'concurrent', {}, ['roi'], [SourceSpan('roi', 1, 1)])
+            calls, barrier = [], Barrier(2)
+            engine.kernel.register_hooks('roi.window_saved', lambda p: calls.append(p))
+            def evidence(*args, **kwargs):
+                barrier.wait(timeout=5)
+                return []
+            with patch.object(engine.cards, 'read_evidence_level2', side_effect=evidence):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(engine.recall_cards, 'proj', ['roi'])
+                    second = pool.submit(engine.hybrid_recall, 'roi', domain='proj')
+                    self.assertTrue(first.result(timeout=10))
+                    self.assertTrue(second.result(timeout=10))
+            self.assertEqual(len(calls), 1)
+            with engine.db.read_connection() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM roi_ledger_entries WHERE role = 'main_window'").fetchone()[0], 1)
+            self.assertEqual(RoiLedger(engine.db).summary()['tokens']['saved_flagship_tokens'], 180)
+            engine._credited_card_ids.clear()
+            with patch.object(engine.kernel.hooks, 'emit', side_effect=RuntimeError('before emit')):
+                with self.assertRaises(RuntimeError):
+                    engine.recall_cards('proj', ['roi'])
+            self.assertNotIn(card.card_id, engine._credited_card_ids)
+            with patch.object(engine.cards, 'read_evidence_level2', return_value=[{'content': 'x'}]):
+                engine.recall_cards('proj', ['roi'])
+            self.assertNotIn(card.card_id, engine._credited_card_ids)
+            engine.recall_cards('proj', ['roi'])
+            self.assertEqual(len(calls), 2)
+
     def setUp(self) -> None:
         self.db = ReijiDatabase(":memory:")
 

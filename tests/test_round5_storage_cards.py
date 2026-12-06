@@ -19,6 +19,66 @@ from reiji_maigo.storage.sqlite_engine import ReijiDatabase
 
 
 class TestRound5StorageAndCards(unittest.TestCase):
+    def test_engine_recall_filters_validity_in_tag_lexical_and_provider_paths(self) -> None:
+        from reiji_maigo.plugins.hybrid_reranker import MemoRrfReranker
+        with ReijiMemoryEngine(db_path=':memory:', load_plugins=False) as engine:
+            for cid, start, end in (('current', '2020-01-01', None),
+                                    ('future', '2999-01-01', None),
+                                    ('a-expired', '2000-01-01', '2020-01-01')):
+                engine.cards.create_card('proj', 'fact', 'needle', {}, ['time'],
+                    [SourceSpan('ep-time', 1, 1)], card_id=cid, valid_from=start, valid_to=end)
+            self.assertEqual([c.card_id for c in engine.recall_cards('proj', ['time'],
+                             as_of='2020-01-01T00:00:00Z')], ['current'])
+            self.assertEqual([c.card_id for c in engine.hybrid_recall('needle')], ['current'])
+            engine.kernel.register_providers('reranker', 'memo_rrf', MemoRrfReranker())
+            for key in ('cards', 'results', 'items'):
+                payload = {key: [{'card_id': cid} for cid in ('future', 'current')], 'metadata': 'keep'}
+                with patch.object(engine.kernel, 'get_provider', return_value=lambda *a, **kw: payload):
+                    self.assertEqual(engine.hybrid_recall('needle'), {key: [{'card_id': 'current'}], 'metadata': 'keep'})
+            self.assertEqual([c['card_id'] for c in engine.hybrid_recall('needle', top_k=1)], ['current'])
+            self.assertEqual([c['card_id'] for c in engine.hybrid_recall('', query_tags=['time'], now_iso='2010-01-01')], ['a-expired'])
+
+    def test_archive_and_wake_rollback_all_writes_and_emit_after_commit(self) -> None:
+        with ReijiMemoryEngine(db_path=':memory:', load_plugins=False) as engine:
+            span = SourceSpan('ep-atomic', 1, 1)
+            event = engine.pool.create_event('atomic', 'start', span)
+            notifications = []
+            for name in ('pool.archived', 'card.woken'):
+                engine.kernel.register_hooks(name, lambda p: notifications.append(engine.db._conn.in_transaction))
+            update = engine.pool.update_status
+            def fail_status(*args, **kwargs):
+                update(*args, **kwargs)
+                raise RuntimeError('after pool update')
+            with patch.object(engine.pool, 'update_status', side_effect=fail_status):
+                with self.assertRaises(RuntimeError):
+                    engine.archive_pool_event(event.event_id, domain='proj', tags=['atomic'], state={})
+            with engine.db.read_connection() as conn:
+                for table in ('memory_cards', 'card_seals', 'memory_tags'):
+                    self.assertEqual(conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0], 0)
+            self.assertEqual(engine.pool.get_event(event.event_id), event)
+            self.assertEqual(notifications, [])
+            card = engine.archive_pool_event(event.event_id, domain='proj', tags=['atomic'], state={}, hibernate=True)
+            revoke = engine.cards.revoke_card
+            def fail_revoke(*args, **kwargs):
+                revoke(*args, **kwargs)
+                raise RuntimeError('after card revocation')
+            for standalone in (False, True):
+                if standalone:
+                    with engine.db.transaction() as conn:
+                        conn.execute('DELETE FROM pool_events')
+                before = engine.pool.list_events(include_inactive=True)
+                with patch.object(engine.cards, 'revoke_card', side_effect=fail_revoke):
+                    with self.assertRaises(RuntimeError):
+                        engine.wake_hibernated_card(card.card_id, 'resume', span)
+                self.assertEqual(engine.pool.list_events(include_inactive=True), before)
+                self.assertEqual(engine.cards.get_card(card.card_id), card)
+                self.assertTrue(engine.verify_card_seals()['ok'])
+                self.assertEqual(notifications, [False])
+            woken = engine.wake_hibernated_card(card.card_id, 'resume', span)
+            self.assertEqual(woken.steps, ('start', 'resume'))
+            self.assertEqual(len(engine.pool.list_events(include_inactive=True)), 1)
+            self.assertEqual(notifications, [False, False])
+
     def _seed_turns(self, db: ReijiDatabase, episode_id: str, count: int) -> list[int]:
         turn_ids: list[int] = []
         for idx in range(1, count + 1):
