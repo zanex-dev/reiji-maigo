@@ -5,9 +5,10 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping
 import ctypes
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -99,7 +100,9 @@ def _validate_safe_transcript_path(path: Path | str) -> Path:
     return target
 
 
-def _win32_read_tail_raw(path: Path, max_bytes: int) -> tuple[bytes, int, bool]:
+def _win32_read_tail_raw(
+    path: Path, max_bytes: int, end_offset: int | None = None,
+) -> tuple[bytes, int, bool]:
     """Read up to max_bytes (plus 1 sentinel byte when truncated) via Win32 shared read."""
     from ctypes import wintypes
 
@@ -169,6 +172,8 @@ def _win32_read_tail_raw(path: Path, max_bytes: int) -> tuple[bytes, int, bool]:
         if not get_file_size_ex(handle, ctypes.byref(size_val)):
             raise ctypes.WinError(ctypes.get_last_error())
         file_size = int(size_val.value)
+        if end_offset is not None:
+            file_size = min(file_size, max(0, end_offset))
         if file_size <= 0 or max_bytes <= 0:
             return b"", file_size, False
 
@@ -215,11 +220,15 @@ def _win32_read_tail_raw(path: Path, max_bytes: int) -> tuple[bytes, int, bool]:
         close_handle(handle)
 
 
-def _posix_read_tail_raw(path: Path, max_bytes: int) -> tuple[bytes, int, bool]:
+def _posix_read_tail_raw(
+    path: Path, max_bytes: int, end_offset: int | None = None,
+) -> tuple[bytes, int, bool]:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(os.fspath(path), flags)
     try:
         file_size = int(os.fstat(fd).st_size)
+        if end_offset is not None:
+            file_size = min(file_size, max(0, end_offset))
         if file_size <= 0 or max_bytes <= 0:
             return b"", file_size, False
 
@@ -253,53 +262,29 @@ def _strip_partial_line_boundaries(
     *,
     file_size: int,
     truncated_head: bool,
+    read_start: int | None = None,
 ) -> tuple[bytes, int]:
     """Strip partial leading UTF-8/line fragments and unflushed trailing partial lines.
 
     Returns ``(clean_bytes, consumed_end_offset)`` where ``consumed_end_offset``
     marks the exact byte offset immediately after the last complete newline.
     """
-    if not raw:
-        return b"", max(0, file_size)
-
-    if truncated_head:
-        sentinel = raw[:1]
-        data = raw[1:]
-        if sentinel != b"\n":
-            first_nl = data.find(b"\n")
-            if first_nl == -1:
-                # Entire tail sits inside a single partial line; hold cursor before it
-                return b"", max(0, file_size - len(data))
-            data = data[first_nl + 1 :]
-    else:
-        data = raw
-        # Guard against corrupted UTF-8 continuation bytes at offset 0
-        if data and 0x80 <= data[0] <= 0xBF:
-            first_nl = data.find(b"\n")
-            if first_nl == -1:
-                return b"", 0
-            data = data[first_nl + 1 :]
-
-    if not data:
-        return b"", file_size
-
-    trailing_partial = 0
-    if not data.endswith(b"\n"):
-        last_nl = data.rfind(b"\n")
-        if last_nl == -1:
-            trailing_partial = len(data)
-            data = b""
-        else:
-            trailing_partial = len(data) - (last_nl + 1)
-            data = data[: last_nl + 1]
-
-    consumed_end = max(0, file_size - trailing_partial)
+    last_nl = raw.rfind(b"\n")
+    if last_nl == -1:
+        return b"", 0
+    if read_start is None:
+        read_start = max(0, file_size - len(raw))
+    consumed_end = read_start + last_nl + 1
+    data = raw[: last_nl + 1]
+    if truncated_head or 0x80 <= data[0] <= 0xBF:
+        data = data[data.find(b"\n") + 1 :]
     return data, consumed_end
 
 
 def _read_shared_tail_window(
     path: Path | str,
     max_bytes: int = TAIL_READ_BYTES,
+    end_offset: int | None = None,
 ) -> tuple[bytes, int, int, bool]:
     """Read sanitized tail window and return (clean_bytes, consumed_end, file_size, truncated)."""
     target = _validate_safe_transcript_path(path)
@@ -307,17 +292,19 @@ def _read_shared_tail_window(
     if stat.S_ISDIR(st.st_mode):
         raise IsADirectoryError(f"Expected file, got directory: {target.name}")
     if max_bytes <= 0:
-        return b"", int(st.st_size), int(st.st_size), False
+        snapshot_size = int(st.st_size) if end_offset is None else min(int(st.st_size), max(0, end_offset))
+        return b"", 0, snapshot_size, False
 
     if os.name == "nt":
-        raw, file_size, truncated_head = _win32_read_tail_raw(target, max_bytes)
+        raw, file_size, truncated_head = _win32_read_tail_raw(target, max_bytes, end_offset)
     else:
-        raw, file_size, truncated_head = _posix_read_tail_raw(target, max_bytes)
+        raw, file_size, truncated_head = _posix_read_tail_raw(target, max_bytes, end_offset)
 
     clean, consumed_end = _strip_partial_line_boundaries(
         raw,
         file_size=file_size,
         truncated_head=truncated_head,
+        read_start=max(0, file_size - max_bytes - 1) if truncated_head else 0,
     )
     return clean, consumed_end, file_size, truncated_head
 
@@ -427,6 +414,7 @@ class TranscriptCursor:
     last_activity_epoch: float | None = None
     last_context_tokens: int = 0
     last_sync_epoch: float = 0.0
+    in_flight: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -439,6 +427,7 @@ class TranscriptCursor:
             "last_activity_epoch": self.last_activity_epoch,
             "last_context_tokens": self.last_context_tokens,
             "last_sync_epoch": self.last_sync_epoch,
+            "in_flight": bool(self.in_flight),
         }
 
     @classmethod
@@ -457,6 +446,7 @@ class TranscriptCursor:
             ),
             last_context_tokens=int(data.get("last_context_tokens", 0)),
             last_sync_epoch=float(data.get("last_sync_epoch", 0.0)),
+            in_flight=data.get("in_flight") if isinstance(data.get("in_flight"), bool) else False,
         )
 
 
@@ -464,8 +454,11 @@ def _parse_epoch_value(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        num = float(value)
-        if num <= 0:
+        try:
+            num = float(value)
+        except OverflowError:
+            return None
+        if not math.isfinite(num) or num <= 0:
             return None
         # Heuristic: convert epoch milliseconds to seconds
         if num > 1e12:
@@ -516,38 +509,40 @@ def _extract_text_content(raw_content: Any) -> str:
 
 
 def _extract_context_tokens(record: Mapping[str, Any]) -> int | None:
-    for key in ("context_tokens", "total_tokens", "prompt_tokens", "input_tokens"):
-        val = record.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
-            return int(val)
-    usage = record.get("usage")
-    if isinstance(usage, Mapping):
-        for key in ("context_tokens", "total_tokens", "prompt_tokens"):
-            val = usage.get(key)
-            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
-                return int(val)
-        input_toks = usage.get("input_tokens")
-        cache_read = usage.get("cache_read_input_tokens", 0)
-        cache_create = usage.get("cache_creation_input_tokens", 0)
-        if isinstance(input_toks, (int, float)) and not isinstance(input_toks, bool):
-            total = int(input_toks)
-            if isinstance(cache_read, (int, float)) and not isinstance(cache_read, bool):
-                total += int(cache_read)
-            if isinstance(cache_create, (int, float)) and not isinstance(cache_create, bool):
-                total += int(cache_create)
-            return max(0, total)
+    msg = record.get("message")
+    msg = msg if isinstance(msg, Mapping) else {}
+    for layer in (record, record.get("usage"), msg, msg.get("usage")):
+        if not isinstance(layer, Mapping):
+            continue
+        for key in ("context_tokens", "prompt_tokens", "input_tokens", "total_tokens"):
+            val = layer.get(key)
+            if not (isinstance(val, int) and not isinstance(val, bool) and val >= 0):
+                continue
+            if key == "input_tokens":
+                caches = [layer.get(k) for k in ("cache_read_input_tokens", "cache_creation_input_tokens")]
+                if any(
+                    v is not None and not (isinstance(v, int) and not isinstance(v, bool) and v >= 0)
+                    for v in caches
+                ):
+                    continue
+                val += sum(v for v in caches if v is not None)
+            return val
     return None
 
 
 def _parse_jsonl_tail(
     data: bytes,
+    *,
+    initial_in_flight: bool = False,
 ) -> tuple[list[dict[str, Any]], int, float | None, int | None, bool]:
     """Parse complete JSONL lines into normalized turns and thermal metadata."""
+    from reiji_maigo.security.sanitizer import ORIGIN_TRUST_LEVELS
+
     turns: list[dict[str, Any]] = []
     parsed_lines = 0
     latest_epoch: float | None = None
     latest_tokens: int | None = None
-    in_flight = False
+    in_flight = bool(initial_in_flight)
 
     if not data:
         return turns, parsed_lines, latest_epoch, latest_tokens, in_flight
@@ -564,13 +559,17 @@ def _parse_jsonl_tail(
         if not isinstance(obj, Mapping):
             continue
         parsed_lines += 1
+        msg = obj.get("message")
+        msg = msg if isinstance(msg, Mapping) else {}
 
         ts_epoch: float | None = None
-        for ts_key in ("timestamp", "created_at", "ts", "epoch", "updated_at"):
-            if ts_key in obj:
-                ts_epoch = _parse_epoch_value(obj.get(ts_key))
+        for layer in (obj, msg):
+            for ts_key in ("timestamp", "created_at", "ts", "epoch", "updated_at"):
+                ts_epoch = _parse_epoch_value(layer.get(ts_key))
                 if ts_epoch is not None:
                     break
+            if ts_epoch is not None:
+                break
         if ts_epoch is not None:
             if latest_epoch is None or ts_epoch > latest_epoch:
                 latest_epoch = ts_epoch
@@ -579,32 +578,49 @@ def _parse_jsonl_tail(
         if tok is not None:
             latest_tokens = tok
 
-        if isinstance(obj.get("in_flight"), bool):
-            in_flight = bool(obj["in_flight"])
+        flight = obj.get("in_flight")
+        if flight is None:
+            flight = msg.get("in_flight")
+        if isinstance(flight, bool):
+            in_flight = flight
 
-        msg = obj.get("message")
-        role_val = obj.get("role") or obj.get("author") or obj.get("sender")
-        content_raw = obj.get("content") if "content" in obj else obj.get("text")
-        if isinstance(msg, Mapping):
-            if not role_val:
-                role_val = msg.get("role") or msg.get("author")
-            if content_raw is None:
-                content_raw = msg.get("content") if "content" in msg else msg.get("text")
+        role_val = (
+            msg.get("role") or msg.get("author") or msg.get("sender")
+            or obj.get("role") or obj.get("author") or obj.get("sender")
+        )
+        content_raw = msg.get("content")
+        if content_raw is None:
+            content_raw = msg.get("text")
+        if content_raw is None:
+            content_raw = obj.get("content")
+        if content_raw is None:
+            content_raw = obj.get("text")
 
         role = str(role_val).strip().lower() if isinstance(role_val, str) else ""
+        if role in ("human", "prompt"):
+            role = "user"
+        elif role in ("model", "ai", "bot"):
+            role = "assistant"
         content = _extract_text_content(content_raw)
-        if role and content:
+        if role and content.strip():
             origin_trust = obj.get("origin_trust")
+            if origin_trust is None:
+                origin_trust = msg.get("origin_trust")
+            if origin_trust is None:
+                origin_trust = (
+                    "user_verified" if role == "user"
+                    else "assistant" if role == "assistant" else "untrusted_external"
+                )
+            elif isinstance(origin_trust, str):
+                origin_trust = origin_trust.strip().lower()
+            if not isinstance(origin_trust, str) or origin_trust not in ORIGIN_TRUST_LEVELS:
+                origin_trust = "untrusted_external"
             turns.append(
                 {
                     "role": role,
                     "content": content,
                     "created_at": _epoch_to_iso(ts_epoch),
-                    "origin_trust": (
-                        str(origin_trust).strip()
-                        if isinstance(origin_trust, str) and origin_trust.strip()
-                        else "user_verified"
-                    ),
+                    "origin_trust": origin_trust,
                 }
             )
 
@@ -801,6 +817,52 @@ class ThermalSyncManager:
             },
         }
 
+    def _fold_tail_window(
+        self, target: Path, max_bytes: int,
+    ) -> tuple[TranscriptCursor, list[dict[str, Any]], int, bool, bool, int]:
+        """Fold only unread complete records into a detached cursor, without writes."""
+        st = os.lstat(target)
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(f"Expected file, got directory: {target.name}")
+        prev = self.get_cursor(target)
+        reset = (
+            prev is None or prev.inode != st.st_ino or prev.dev != st.st_dev
+            or st.st_size < prev.offset or st.st_size < prev.size
+        )
+        cursor = (
+            TranscriptCursor(
+                os.path.abspath(os.fspath(target)), int(st.st_ino), int(st.st_dev), int(st.st_size), 0,
+            )
+            if reset else replace(prev, size=int(st.st_size))
+        )
+        delta = cursor.size - cursor.offset
+        clean = b""
+        turns: list[dict[str, Any]] = []
+        parsed_lines = 0
+        if delta > 0 and max_bytes > 0:
+            clean, consumed_end, read_size, _truncated = _read_shared_tail_window(
+                target, max_bytes=min(delta, max_bytes), end_offset=cursor.size,
+            )
+            after = os.lstat(target)
+            if (
+                read_size != cursor.size or after.st_ino != cursor.inode
+                or after.st_dev != cursor.dev or after.st_size < cursor.size
+            ):
+                raise OSError("Transcript changed while reading; retry without advancing cursor")
+            turns, parsed_lines, epoch, tokens, cursor.in_flight = _parse_jsonl_tail(
+                clean, initial_in_flight=cursor.in_flight,
+            )
+            cursor.offset = max(cursor.offset, consumed_end)
+            if parsed_lines:
+                activity = epoch if epoch is not None else float(st.st_mtime)
+                cursor.last_activity_epoch = (
+                    max(cursor.last_activity_epoch, activity)
+                    if cursor.last_activity_epoch is not None else activity
+                )
+            if tokens is not None:
+                cursor.last_context_tokens = tokens
+        return cursor, turns, parsed_lines, reset and prev is not None, delta > max_bytes, len(clean)
+
     def probe_transcript(
         self,
         path: Path | str,
@@ -810,36 +872,22 @@ class ThermalSyncManager:
     ) -> dict[str, Any]:
         """Probe a transcript file via lock-free tail read and evaluate thermal state."""
         target = _validate_safe_transcript_path(path)
-        st = os.lstat(target)
-        clean, consumed_end, file_size, truncated = _read_shared_tail_window(
-            target,
-            max_bytes=max_bytes,
+        cursor, turns, parsed_lines, _reset, truncated, tail_bytes = self._fold_tail_window(
+            target, max_bytes,
         )
-        turns, parsed_lines, latest_epoch, latest_tokens, in_flight = _parse_jsonl_tail(
-            clean
-        )
-
-        if file_size == 0 and latest_epoch is None:
-            activity_epoch: float | None = None
-        elif latest_epoch is not None:
-            activity_epoch = latest_epoch
-        else:
-            activity_epoch = float(st.st_mtime)
-
-        context_tokens = latest_tokens if latest_tokens is not None else 0
         snapshot = evaluate_thermal_state(
-            last_activity_epoch=activity_epoch,
+            last_activity_epoch=cursor.last_activity_epoch,
             now_epoch=now_epoch,
-            context_tokens=context_tokens,
-            in_flight=in_flight,
+            context_tokens=cursor.last_context_tokens,
+            in_flight=cursor.in_flight,
         )
 
-        report = {
+        return {
             "path": os.path.abspath(os.fspath(target)),
-            "file_size": file_size,
-            "inode": int(st.st_ino),
-            "consumed_end_offset": consumed_end,
-            "tail_bytes": len(clean),
+            "file_size": cursor.size,
+            "inode": cursor.inode,
+            "consumed_end_offset": cursor.offset,
+            "tail_bytes": tail_bytes,
             "window_truncated": truncated,
             "parsed_lines": parsed_lines,
             "turn_count": len(turns),
@@ -852,8 +900,6 @@ class ThermalSyncManager:
             "should_digest_on_cooldown": snapshot.should_digest_on_cooldown,
             "thermal": snapshot.to_dict(),
         }
-        self._last_probe = report
-        return report
 
     def sync_tail(
         self,
@@ -865,60 +911,12 @@ class ThermalSyncManager:
     ) -> dict[str, Any]:
         """Incrementally sync new JSONL turns using (inode/size/offset) cursor."""
         target = _validate_safe_transcript_path(path)
-        st = os.lstat(target)
-        if stat.S_ISDIR(st.st_mode):
-            raise IsADirectoryError(f"Expected file, got directory: {target.name}")
-
         now = float(time.time() if now_epoch is None else now_epoch)
         abs_path = os.path.abspath(os.fspath(target))
         key = self._cursor_key(target)
-        prev = self._cursors.get(key)
-
-        inode = int(st.st_ino)
-        dev = int(st.st_dev)
-        file_size = int(st.st_size)
-
-        cursor_reset = False
-        if prev is None or prev.inode != inode or prev.dev != dev or file_size < prev.offset:
-            prev_offset = 0
-            prev_synced = 0
-            prev_activity = None
-            prev_tokens = 0
-            cursor_reset = prev is not None
-        else:
-            prev_offset = prev.offset
-            prev_synced = prev.synced_turns
-            prev_activity = prev.last_activity_epoch
-            prev_tokens = prev.last_context_tokens
-
-        delta = max(0, file_size - prev_offset)
-        window_truncated = False
-        turns: list[dict[str, Any]] = []
-        parsed_lines = 0
-        latest_epoch = prev_activity
-        latest_tokens = prev_tokens
-        in_flight = False
-        new_offset = prev_offset
-
-        if delta > 0:
-            read_limit = min(delta, TAIL_READ_BYTES)
-            window_truncated = delta > TAIL_READ_BYTES
-            clean, consumed_end, _cur_size, _trunc = _read_shared_tail_window(
-                target,
-                max_bytes=read_limit,
-            )
-            turns, parsed_lines, parsed_epoch, parsed_tokens, in_flight = _parse_jsonl_tail(
-                clean
-            )
-            new_offset = max(prev_offset, consumed_end)
-            if parsed_epoch is not None:
-                latest_epoch = parsed_epoch
-            elif file_size > 0 and latest_epoch is None:
-                latest_epoch = float(st.st_mtime)
-            if parsed_tokens is not None:
-                latest_tokens = parsed_tokens
-        elif file_size > 0 and latest_epoch is None:
-            latest_epoch = float(st.st_mtime)
+        cursor, turns, parsed_lines, cursor_reset, window_truncated, _tail_bytes = self._fold_tail_window(
+            target, TAIL_READ_BYTES,
+        )
 
         ep_id = (
             episode_id.strip()
@@ -938,25 +936,16 @@ class ThermalSyncManager:
             )
             turn_ids.append(int(tid))
 
-        cursor = TranscriptCursor(
-            path=abs_path,
-            inode=inode,
-            dev=dev,
-            size=file_size,
-            offset=new_offset,
-            synced_turns=prev_synced + len(turn_ids),
-            last_activity_epoch=latest_epoch,
-            last_context_tokens=latest_tokens,
-            last_sync_epoch=round(now, 3),
-        )
+        cursor.synced_turns += len(turn_ids)
+        cursor.last_sync_epoch = round(now, 3)
         self._cursors[key] = cursor
         self._save_cursors(updated_keys=(key,))
 
         snapshot = evaluate_thermal_state(
-            last_activity_epoch=latest_epoch,
+            last_activity_epoch=cursor.last_activity_epoch,
             now_epoch=now,
-            context_tokens=latest_tokens,
-            in_flight=in_flight,
+            context_tokens=cursor.last_context_tokens,
+            in_flight=cursor.in_flight,
         )
 
         handoff_emitted = False

@@ -24,6 +24,12 @@ from reiji_maigo.plugins.thermal_sync import (
     WARN_IDLE_SEC,
     ThermalSyncManager,
     ThermalSyncPlugin,
+    TranscriptCursor,
+    _extract_context_tokens,
+    _parse_jsonl_tail,
+    _posix_read_tail_raw,
+    _read_shared_tail_window,
+    _win32_read_tail_raw,
     create_plugin,
     evaluate_thermal_state,
     has_reparse_or_symlink,
@@ -124,6 +130,78 @@ class ThermalStateMachineTests(unittest.TestCase):
         self.assertTrue(tier_2x.should_digest_on_cooldown)
 
 
+class TranscriptParsingTests(unittest.TestCase):
+    def test_role_aliases_nested_priority_and_explicit_trust(self) -> None:
+        for aliases, role, trust in (
+            (("user", "human", "prompt"), "user", "user_verified"),
+            (("assistant", "model", "ai", "bot"), "assistant", "assistant"),
+            (("system", "tool", "function", "external", "unknown"), None, "untrusted_external"),
+        ):
+            for alias in aliases:
+                with self.subTest(alias=alias):
+                    row = {"role": "user", "content": "outer", "message": {"sender": f" {alias.upper()} ", "text": "inner"}}
+                    turn = _parse_jsonl_tail((json.dumps(row) + "\n").encode())[0][0]
+                    self.assertEqual((turn["role"], turn["content"], turn["origin_trust"]), (role or alias, "inner", trust))
+        for value, expected in (
+            (None, "assistant"), (" USER_VERIFIED ", "user_verified"),
+            (" Assistant ", "assistant"), (" UNTRUSTED_EXTERNAL ", "untrusted_external"),
+            ("admin", "untrusted_external"), ("", "untrusted_external"),
+            (7, "untrusted_external"), (True, "untrusted_external"),
+            ([], "untrusted_external"), ({}, "untrusted_external"),
+        ):
+            for outer in (False, True):
+                with self.subTest(value=value, outer=outer):
+                    row = {"message": {"author": "model", "content": "safe"}}
+                    row["origin_trust"] = value if outer else None
+                    row["message"]["origin_trust"] = "assistant" if outer else value
+                    turn = _parse_jsonl_tail((json.dumps(row) + "\n").encode())[0][0]
+                    self.assertEqual(turn["origin_trust"], expected)
+        row = {"message": {"role": "user", "content": ""}, "content": "outer", "usage": {"context_tokens": 0}, "in_flight": True}
+        turns, lines, _, tokens, flight = _parse_jsonl_tail((json.dumps(row) + "\n").encode())
+        self.assertEqual((turns, lines, tokens, flight), ([], 1, 0, True))
+
+    def test_four_usage_layers_priority_and_strict_cache_types(self) -> None:
+        for wrap in (lambda x: x, lambda x: {"usage": x}, lambda x: {"message": x}, lambda x: {"message": {"usage": x}}):
+            for values, expected in (
+                ({"context_tokens": 0, "prompt_tokens": 9}, 0),
+                ({"context_tokens": False, "prompt_tokens": 3, "total_tokens": 99}, 3),
+                ({"input_tokens": 10, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 30, "total_tokens": 99}, 60),
+                ({"input_tokens": 10}, 10),
+                ({"input_tokens": 0, "cache_read_input_tokens": None}, 0),
+            ):
+                with self.subTest(values=values, wrap=wrap):
+                    self.assertEqual(_extract_context_tokens(wrap(values)), expected)
+            for bad in (True, False, 1.5, "2", -1, [], {}):
+                self.assertIsNone(_extract_context_tokens(wrap({key: bad for key in ("context_tokens", "prompt_tokens", "input_tokens", "total_tokens")})))
+                for cache_key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+                    self.assertEqual(_extract_context_tokens(wrap({"input_tokens": 10, cache_key: bad, "total_tokens": 7})), 7)
+        row = {"total_tokens": 1, "usage": {"context_tokens": 2}, "message": {"context_tokens": 3, "usage": {"context_tokens": 4}}}
+        for expected in range(1, 5):
+            self.assertEqual(_extract_context_tokens(row), expected)
+            if expected == 1:
+                del row["total_tokens"]
+            elif expected == 2:
+                del row["usage"]
+            elif expected == 3:
+                del row["message"]["context_tokens"]
+        for tokens, tier in ((179999, "1x"), (180000, "near_2x"), (199999, "near_2x"), (200000, "2x")):
+            self.assertEqual(evaluate_thermal_state(last_activity_epoch=1000, now_epoch=1020, context_tokens=tokens).pricing_tier, tier)
+
+    def test_metadata_timestamp_fallback_and_flight_transitions(self) -> None:
+        rows = [
+            {"timestamp": float("nan"), "in_flight": None, "message": {"timestamp": 1000, "in_flight": True}},
+            {"timestamp": float("inf"), "usage": {"prompt_tokens": 22}},
+            {"timestamp": 900, "message": {"timestamp": 2000}, "in_flight": "false"},
+            {"timestamp": "-inf", "message": {"usage": {"context_tokens": 0}, "in_flight": False}},
+        ]
+        parsed = _parse_jsonl_tail(("\n".join(map(json.dumps, rows)) + "\n").encode(), initial_in_flight=True)
+        self.assertEqual(parsed, ([], 4, 1000, 0, False))
+        for value in (None, "false", 0, 1, [], {}):
+            row = {"in_flight": value, "message": {"in_flight": False}}
+            self.assertEqual(_parse_jsonl_tail(json.dumps(row).encode(), initial_in_flight=True)[-1], value is not None)
+        self.assertTrue(_parse_jsonl_tail(b"", initial_in_flight=True)[-1])
+
+
 class SharedTailReaderTests(unittest.TestCase):
     def test_rejects_media_suffixes_and_user_uploaded_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -185,6 +263,21 @@ class SharedTailReaderTests(unittest.TestCase):
                 writer.flush()
                 tail = read_shared_tail_bytes(p)
                 self.assertEqual(tail, row)
+
+    def test_snapshot_end_offsets_and_short_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tail.jsonl"
+            rows = b"first\nsecond\nthird\n"
+            path.write_bytes(rows)
+            reader = _win32_read_tail_raw if os.name == "nt" else _posix_read_tail_raw
+            self.assertEqual(reader(path, 7, end_offset=13), (b"\nsecond\n", 13, True))
+            self.assertEqual(_read_shared_tail_window(path, max_bytes=7, end_offset=13), (b"second\n", 13, 13, True))
+            if os.name == "nt":
+                with mock.patch("os.name", "posix"):
+                    self.assertEqual(_posix_read_tail_raw(path, 7, end_offset=13), (b"\nsecond\n", 13, True))
+            for raw, expected in ((b"", 0), (b"first", 0), (b"first\nsec", 6)):
+                with mock.patch(f"reiji_maigo.plugins.thermal_sync.{reader.__name__}", return_value=(raw, len(rows), False)):
+                    self.assertEqual(_read_shared_tail_window(path)[1], expected)
 
 
 class ThermalSyncManagerAndPluginTests(unittest.TestCase):
@@ -313,6 +406,165 @@ class ThermalSyncManagerAndPluginTests(unittest.TestCase):
         res2 = mgr.sync_tail(transcript, now_epoch=t0 + 12.0)
         self.assertTrue(res2["cursor_reset"])
         self.assertEqual(res2["synced_turns"], 1)
+
+    def test_nested_turns_reach_real_sanitizer_with_valid_trust(self) -> None:
+        transcript = self.root / "trust.jsonl"
+        rows = [{"message": {"role": role, "content": "ordinary text"}, "origin_trust": trust}
+                for role in ("human", "model", "tool", "system", "unknown")
+                for trust in (None, " ASSISTANT ", "admin", "", 1, True, [])]
+        transcript.write_text("\n".join(map(json.dumps, rows)) + "\n", encoding="utf-8")
+        events = []
+        self.engine.kernel.hooks.register("turn.appended", events.append)
+        result = ThermalSyncManager(self.engine).sync_tail(transcript)
+        self.assertEqual(result["synced_turns"], len(rows))
+        for row, event in zip(rows, events, strict=True):
+            role = row["message"]["role"]
+            if row["origin_trust"] is None:
+                expected = {"human": "user_verified", "model": "assistant"}.get(role, "untrusted_external")
+            else:
+                expected = "assistant" if row["origin_trust"] == " ASSISTANT " else "untrusted_external"
+            self.assertEqual(event["origin_trust"], expected)
+
+    def test_persistent_flight_sequence_and_read_only_probe_agreement(self) -> None:
+        transcript = self.root / "flight.jsonl"
+        t0 = 1_700_000_000.0
+        transcript.write_text(json.dumps({"timestamp": t0, "in_flight": True, "context_tokens": 200000}) + "\n", encoding="utf-8")
+        handoffs, scribes = [], []
+        self.engine.kernel.hooks.register("thermal.handoff_ready", handoffs.append)
+        self.engine.kernel.hooks.register("thermal.scribe_requested", scribes.append)
+        mgr = ThermalSyncManager(self.engine)
+        mgr.sync_tail(transcript, now_epoch=t0)
+        mgr = ThermalSyncManager(self.engine)
+        self.assertTrue(mgr.get_cursor(transcript).in_flight)
+        for role in (None, "assistant", "tool", "user", "stop"):
+            if role:
+                row = {"timestamp": t0 - 10, "message": {"role": role, "content": "complete"}}
+                if role == "stop":
+                    row["message"]["in_flight"] = False
+                with transcript.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(row) + "\n")
+            before = (mgr.status_summary(), mgr._cursor_store_path.read_bytes(), self.engine.status()["counts"])
+            with (
+                mock.patch.object(self.engine, "append_turn", wraps=self.engine.append_turn) as append,
+                mock.patch.object(mgr, "_save_cursors") as save,
+                mock.patch.object(self.engine.kernel.hooks, "emit") as emit,
+            ):
+                probe = mgr.probe_transcript(transcript, now_epoch=t0 + 600)
+                append.assert_not_called()
+                save.assert_not_called()
+                emit.assert_not_called()
+            self.assertEqual((mgr.status_summary(), mgr._cursor_store_path.read_bytes(), self.engine.status()["counts"]), before)
+            synced = mgr.sync_tail(transcript, now_epoch=t0 + 600, trigger_scribe_on_cool=True)
+            self.assertEqual(probe["thermal"], synced["thermal"])
+            self.assertEqual(probe["consumed_end_offset"], synced["cursor"]["offset"])
+            self.assertEqual(synced["phase"], "cold" if role == "stop" else "active")
+            self.assertEqual(synced["handoff_emitted"], role == "stop")
+            self.assertEqual(synced["scribe_triggered"], role == "stop")
+            self.assertEqual(synced["thermal"]["last_activity_epoch"], t0)
+        self.assertEqual((len(handoffs), len(scribes)), (1, 1))
+        saved = json.loads(mgr._cursor_store_path.read_text(encoding="utf-8"))
+        key = mgr._cursor_key(transcript)
+        for value in ("missing", "false", 0, 1, 0.0, None, [], {}, True, False):
+            if value == "missing":
+                saved[key].pop("in_flight", None)
+            else:
+                saved[key]["in_flight"] = value
+            mgr._cursor_store_path.write_text(json.dumps(saved), encoding="utf-8")
+            restored = ThermalSyncManager(self.engine).get_cursor(transcript)
+            self.assertIs(restored.in_flight, value is True)
+            self.assertIs(restored.to_dict()["in_flight"], value is True)
+        self.assertFalse(TranscriptCursor("old", 0, 0, 0, 0, 0, None, 0, 0).in_flight)
+
+    def test_partial_utf8_window_and_metadata_activity(self) -> None:
+        transcript = self.root / "partial.jsonl"
+        t0 = 1_700_000_000.0
+        mgr = ThermalSyncManager(self.engine)
+        prefix = json.dumps({"timestamp": t0, "in_flight": True}).encode() + b"\n"
+        line = json.dumps({"role": "assistant", "content": "中文"}, ensure_ascii=False).encode() + b"\n"
+        transcript.write_bytes(prefix)
+        mgr.sync_tail(transcript, now_epoch=t0)
+        with transcript.open("ab") as stream:
+            stream.write(b"x" * TAIL_READ_BYTES + b"\n" + line[:-4])
+        first = mgr.sync_tail(transcript, now_epoch=t0 + 600)
+        self.assertTrue(first["window_truncated"])
+        self.assertEqual(first["phase"], "active")
+        self.assertEqual(first["synced_turns"], 0)
+        self.assertEqual(first["cursor"]["offset"], len(prefix) + TAIL_READ_BYTES + 1)
+        with transcript.open("ab") as stream:
+            stream.write(line[-4:])
+        os.utime(transcript, (t0 + 20, t0 + 20))
+        result = mgr.sync_tail(transcript, now_epoch=t0 + 30)
+        self.assertEqual(result["synced_turns"], 1)
+        self.assertEqual(result["cursor"]["last_activity_epoch"], t0 + 20)
+        os.utime(transcript, (t0 + 1000, t0 + 1000))
+        self.assertEqual(mgr.sync_tail(transcript, now_epoch=t0 + 1001)["cursor"]["last_activity_epoch"], t0 + 20)
+
+    def test_truncation_matrix_and_read_races_do_not_advance_dirty_cursor(self) -> None:
+        transcript = self.root / "races.jsonl"
+        row = b'{"role":"user","content":"ok"}\n'
+        for partial in (False, True):
+            transcript.write_bytes(row + (b"x" * 100 if partial else b""))
+            mgr = ThermalSyncManager(self.engine)
+            mgr.sync_tail(transcript)
+            prev = mgr.get_cursor(transcript)
+            prev.in_flight, prev.last_context_tokens = True, 200000
+            prev.last_activity_epoch = 1234
+            transcript.write_bytes(row if partial else b"")
+            result = mgr.sync_tail(transcript)
+            self.assertTrue(result["cursor_reset"])
+            activity = transcript.stat().st_mtime if partial else None
+            self.assertEqual((result["cursor"]["in_flight"], result["context_tokens"], result["thermal"]["last_activity_epoch"]), (False, 0, activity))
+            self.assertEqual(result["cursor"]["synced_turns"], int(partial))
+        transcript.write_bytes(row)
+        mgr = ThermalSyncManager(self.engine, cursor_store_path=self.root / "race_cursors.json")
+        read = _read_shared_tail_window
+        def append_during_read(path, **kwargs):
+            with transcript.open("ab") as stream:
+                stream.write(row)
+            return read(path, **kwargs)
+        with mock.patch("reiji_maigo.plugins.thermal_sync._read_shared_tail_window", side_effect=append_during_read):
+            result = mgr.sync_tail(transcript)
+        self.assertEqual((result["synced_turns"], result["cursor"]["offset"], result["cursor"]["size"]), (1, len(row), len(row)))
+        self.assertEqual(mgr.sync_tail(transcript)["synced_turns"], 1)
+        with transcript.open("ab") as stream:
+            stream.write(row)
+        prev = mgr.get_cursor(transcript).to_dict()
+        with (
+            mock.patch("reiji_maigo.plugins.thermal_sync._read_shared_tail_window", return_value=(row, len(row), len(row), False)),
+            mock.patch.object(self.engine, "append_turn") as append,
+        ):
+            with self.assertRaises(OSError):
+                mgr.sync_tail(transcript)
+            append.assert_not_called()
+        self.assertEqual(mgr.get_cursor(transcript).to_dict(), prev)
+        with transcript.open("ab") as stream:
+            stream.write(row)
+        reader_name = "_win32_read_tail_raw" if os.name == "nt" else "_posix_read_tail_raw"
+        for raw, advance in ((b"", 0), (b"\n" + row[:8], 0), (b"\n" + row, len(row))):
+            with mock.patch(f"reiji_maigo.plugins.thermal_sync.{reader_name}", return_value=(raw, transcript.stat().st_size, True)):
+                result = mgr.sync_tail(transcript)
+            self.assertEqual(result["cursor"]["offset"], prev["offset"] + advance)
+            self.assertLessEqual(0, result["cursor"]["offset"])
+            self.assertLessEqual(result["cursor"]["offset"], result["cursor"]["size"])
+        self.assertEqual(mgr.sync_tail(transcript)["synced_turns"], 1)
+        prev = mgr.get_cursor(transcript).to_dict()
+        with transcript.open("ab") as stream:
+            stream.write(row)
+        def replace_during_read(path, **kwargs):
+            result = read(path, **kwargs)
+            replacement = self.root / "replacement.jsonl"
+            replacement.write_bytes(row * 6)
+            os.replace(replacement, transcript)
+            return result
+        with (
+            mock.patch("reiji_maigo.plugins.thermal_sync._read_shared_tail_window", side_effect=replace_during_read),
+            mock.patch.object(self.engine, "append_turn") as append,
+        ):
+            with self.assertRaises(OSError):
+                mgr.sync_tail(transcript)
+            append.assert_not_called()
+        self.assertEqual(mgr.get_cursor(transcript).to_dict(), prev)
+        self.assertTrue(mgr.sync_tail(transcript)["cursor_reset"])
 
     def test_plugin_registration_and_radar_cli_subcommands(self) -> None:
         plugin = create_plugin()
