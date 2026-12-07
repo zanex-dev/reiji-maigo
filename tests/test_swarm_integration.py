@@ -461,6 +461,7 @@ class TestShinobuSwarmBridge(unittest.TestCase):
                     coord_close.assert_not_called()
 
     def test_close_shares_one_deadline_across_threads_and_coordinator(self) -> None:
+        import gc
         import threading
         import time
 
@@ -478,12 +479,20 @@ class TestShinobuSwarmBridge(unittest.TestCase):
                 return real_monotonic()
             return next(ticks, 103)
 
-        with mock.patch('reiji_maigo.bridges.shinobu.time.monotonic', side_effect=_fake_monotonic):
-            plugin.close(timeout=4)
+        gc.collect()
+        was_gc_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            with mock.patch('reiji_maigo.bridges.shinobu.time.monotonic', side_effect=_fake_monotonic):
+                plugin.close(timeout=4)
+        finally:
+            if was_gc_enabled:
+                gc.enable()
+            plugin._bg_threads.clear()
+            plugin._coordinator = None
         first.join.assert_called_once_with(timeout=3)
         second.join.assert_called_once_with(timeout=2)
         coord.close.assert_called_once_with(timeout=1)
-        plugin._bg_threads.clear()
 
     def test_shinobu_tools_and_closed_loop_hooks(self) -> None:
         runner = _make_tri_worker_runner()

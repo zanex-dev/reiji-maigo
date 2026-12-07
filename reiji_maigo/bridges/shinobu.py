@@ -215,7 +215,8 @@ class ReijiShinobuPlugin:
 
     def close(self, *, timeout: float = 20.0) -> None:
         """Close managed coordinator and engine if owned by this plugin."""
-        deadline = time.monotonic() + max(0.0, timeout)
+        budget = max(0.0, float(timeout))
+        deadline = (time.monotonic() + budget) if budget > 0.0 else None
         with self._lifecycle_lock, self._bg_lock:
             self._closed = True
             pending_threads = list(self._bg_threads)
@@ -230,10 +231,10 @@ class ReijiShinobuPlugin:
         current = threading.current_thread()
         for thread in pending_threads:
             if thread is not current and thread.is_alive():
-                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+                thread.join(timeout=0.0 if deadline is None else max(0.0, deadline - time.monotonic()))
         exited = idle
         try:
-            remaining = max(0.0, timeout) if idle else max(0.0, deadline - time.monotonic())
+            remaining = budget if idle else (0.0 if deadline is None else max(0.0, deadline - time.monotonic()))
             exited = coordinator is None or coordinator.close(timeout=remaining) is not False
         finally:
             with self._lifecycle_lock, self._bg_lock:
@@ -268,6 +269,13 @@ class ReijiShinobuPlugin:
 
     def __del__(self) -> None:
         try:
+            if (
+                getattr(self, "_closed", True)
+                and not getattr(self, "_bg_threads", None)
+                and getattr(self, "_coordinator", None) is None
+                and getattr(self, "_engine", None) is None
+            ):
+                return
             self.close(timeout=0)
         except Exception:
             pass
