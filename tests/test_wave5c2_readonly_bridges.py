@@ -1,4 +1,4 @@
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, chdir, closing
 from dataclasses import replace
 import io
 import json
@@ -23,7 +23,7 @@ from reiji_maigo.swarm.runner import CallableFlashRunner
 
 class TestWave5C2(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / 'reiji_maigo' / '_versions')
+        tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         entry_point = SimpleNamespace(name='readonly_probe', load=lambda: SimpleNamespace(register_cli=lambda k: k.register_cli('readonly_probe', lambda *args: 0)))
@@ -227,12 +227,13 @@ class TestWave5C2(unittest.TestCase):
             with self.assertRaisesRegex(sqlite3.OperationalError, 'no such vfs'):
                 ReijiDatabase(target.as_uri() + '?vfs=missing_vfs&mode=rwc', read_only=True)
         before = self.snapshot(self.root)
-        for target in (path.as_uri(), 'file:' + path.relative_to(Path.cwd()).as_posix()):
-            for suffix in ('', '?mode=rw', '?mode=rwc', '?mode=ro&mode=rwc', '?%6dode=rwc'):
-                with ReijiDatabase(target + suffix, read_only=True) as db, db.read_connection() as conn:
-                    self.assertEqual([r[0] for r in conn.execute("SELECT name FROM sqlite_master")], ['legacy'])
-                    self.assertEqual(conn.execute('PRAGMA query_only').fetchone()[0], 1)
-                self.assertEqual(self.snapshot(self.root), before)
+        with chdir(self.root):
+            for target in (path.as_uri(), 'file:' + path.name):
+                for suffix in ('', '?mode=rw', '?mode=rwc', '?mode=ro&mode=rwc', '?%6dode=rwc'):
+                    with ReijiDatabase(target + suffix, read_only=True) as db, db.read_connection() as conn:
+                        self.assertEqual([r[0] for r in conn.execute("SELECT name FROM sqlite_master")], ['legacy'])
+                        self.assertEqual(conn.execute('PRAGMA query_only').fetchone()[0], 1)
+                    self.assertEqual(self.snapshot(self.root), before)
         uri = (self.root / 'named').as_uri() + '?mode=memory&cache=shared'
         with closing(sqlite3.connect(uri, uri=True)) as owner:
             owner.execute('CREATE TABLE shared(id INTEGER)')
