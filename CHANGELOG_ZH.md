@@ -6,6 +6,30 @@
 
 日志格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0 (SemVer)](https://semver.org/lang/zh-CN/)。
 
+## [0.4.0] - 2026-12-07 — Python 3.15+ 基线升级、Wave 1–5 全栈事务与安全加固、热同步飞行状态机与去硬编码靶场消融
+
+将 **`reiji-maigo`（零时迷子）** 正式升级至现代 **Python `>= 3.15` 零第三方依赖（`dependencies = []`）** 基线（同步升级 GitHub Actions `v7`），完成 Wave 1–5 全链路事务原子性、零写入只读路径与三蜂/桥接安全加固，并交付 **Wave 6A/6B** 能力升级（裸核与全插件双模 **`441` 项单测在 `-W error::ResourceWarning` 下全绿通过**）。
+
+### 运行基线与工程工具链
+- **Python 3.15+ 原生基线（`pyproject.toml`, `.github/workflows/ci.yml`）**：
+  - 将 `requires-python` 升级至 `>=3.15` 并切换 CI 至 Actions `v7`，清理历史版本兼容胶水，保持零外部依赖。
+
+### Wave 6A / 6B 核心能力升级
+- **热同步共享尾读窗口与飞行状态机（`reiji_maigo/plugins/thermal_sync.py`）**：
+  - 升级 Win32 共享模式尾读（`_FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE`）与重解析点拦截，引入 `in_flight` 流式状态机、4 层嵌套 Token 解包与严格 `origin_trust` 来源映射。
+- **去硬编码对抗靶场与真实 `hybrid_recall` 消融验证（`reiji_maigo/plugins/bench_harness.py`）**：
+  - 移除基准靶场硬编码逻辑，升级为通用主体绑定抽取（`_DeterministicBenchRunner`），接入真实 `hybrid_recall` 前瞻消融检验（`verify_foresight_ablation()`）与只读加密 `SecretVault` 凭据解析。
+
+### Wave 1–5 全栈事务、零信任与桥接加固
+- **微内核、存储与嵌套事务收敛（`core/kernel.py`, `storage/sqlite_engine.py`, `cards/card_store.py`）**：
+  - 补齐插件卸载清理、`SAVEPOINT` 嵌套事务安全回滚、严格契约校验、双时态有效性与重排器对齐、原子覆写状态更新及 `PPR` 数值有限性保护。
+- **零信任审计与提交后伴生锚点（`security/audit_gate.py`, `security/vault.py`, `security/sanitizer.py`）**：
+  - 强化审计/审批事务原子性、提交后再更新外部伴生锚点、严格 `origin_trust` 来源信任分级与 `SecretVault` 初始化加锁。
+- **无头三蜂与内置插件一致性加固（`swarm/*`, `plugins/epoch_vault.py`, `plugins/roi_ledger.py`, `plugins/bootstrap_importer.py`, `plugins/hybrid_reranker.py`）**：
+  - 加固模型运行器配额/L0 前缀校验、速记蜂原子落盘与严格 `SourceSpan` 裁剪、侦察蜂证据落地引用、馆长蜂同域原子事务、总控 OS 文件锁心跳与只读脉搏路径、纪元冷库 CAS 墓碑还原、ROI 计价快照、防 BOM 原子导入及重排器批量查询。
+- **真零写入只读桥接与零句柄泄漏（`bridges/mcp_stdio.py`, `bridges/shinobu.py`, `bridges/star_panel.py`, `cli.py`）**：
+  - 封死 `--read-only` MCP 与数据库只读路径的隐式写入、加固线帧字节上限、统一 Shinobu / CLI / 星盘桥接的资源安全关闭（清零 `ResourceWarning`）并对齐星盘 KPI 指标。
+
 ## [0.3.0] - 2026-11-29 — 三大微内核认知互通合体、自动整备、Unicode v3 全语种检索与红队对抗安全加固
 
 在严守**零第三方依赖（`dependencies = []`）**、**仓间零硬耦合**与 **100% 锁定 `L0` Prompt KV 缓存前缀**的前提下，正式打通 **零时迷子（`reiji-maigo`）× 忍野忍（`shinobu-core`）× 螺旋风琴（`rasen-fuukin`）** 的运行时隔离边界，并同步完成全语种 `v3` 分词升级与四层安全装甲对抗加固。

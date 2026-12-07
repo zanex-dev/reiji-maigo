@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/zanex-dev/reiji-maigo/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/tests-330%2F330%20passing-brightgreen" alt="Tests 330/330" /></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-v0.3.0-be123c" alt="Version v0.3.0" /></a>
+  <a href="https://github.com/zanex-dev/reiji-maigo/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/tests-441%2F441%20passing-brightgreen" alt="Tests 441/441" /></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-v0.4.0-be123c" alt="Version v0.4.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-e11d48.svg" alt="License: PolyForm Noncommercial 1.0.0" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.15%2B%20(0%20deps)-3776AB.svg" alt="Python 3.15+ (0 deps)" /></a>
   <img src="https://img.shields.io/badge/L0%20KV%20Cache-100%25%20Locked-d97706" alt="100% L0 Cache Locked" />

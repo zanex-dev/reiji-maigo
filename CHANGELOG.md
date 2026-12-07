@@ -6,6 +6,30 @@ All notable changes to **`reiji-maigo`** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-07 — Python 3.15+ Baseline, Full-Stack Wave 1–5 Hardening, Thermal Sync Flight State Machine & De-Hardcoded Bench Ablation
+
+Elevates **`reiji-maigo`** to a modern **Python `>= 3.15` zero-dependency (`dependencies = []`)** baseline (GitHub Actions `v7`), completes a six-wave end-to-end audit across transactional atomicity, zero-write read-only paths, and swarm/bridge safety, and ships **Wave 6A/6B** upgrades to `thermal_sync` and `bench_harness` (**`441` dual-mode tests passing with `-W error::ResourceWarning`**).
+
+### Baseline & Tooling
+- **Python 3.15+ Native Baseline (`pyproject.toml`, `.github/workflows/ci.yml`)**:
+  - Upgraded `requires-python` to `>=3.15` and CI workflows to Actions `v7`, removing legacy compatibility shims while keeping zero third-party dependencies.
+
+### Wave 6A / 6B Functional Upgrades
+- **Thermal Sync Shared Tail Window & Flight State Machine (`reiji_maigo/plugins/thermal_sync.py`)**:
+  - Upgraded Win32 shared-mode tail reading (`_FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE`) with reparse-point checks, an `in_flight` streaming state machine, 4-layer nested token unwrapping, and strict `origin_trust` normalization.
+- **De-Hardcoded Bench Harness & Real `hybrid_recall` Ablation (`reiji_maigo/plugins/bench_harness.py`)**:
+  - Replaced hardcoded benchmark fixtures with generic subject-bound extraction (`_DeterministicBenchRunner`), wired real `hybrid_recall` foresight ablation verification (`verify_foresight_ablation()`), and integrated read-only encrypted `SecretVault` credential resolution.
+
+### Full-Stack Wave 1–5 Transactional, Security & Bridge Hardening
+- **Kernel, Storage & Nested Transactions (`core/kernel.py`, `storage/sqlite_engine.py`, `cards/card_store.py`)**:
+  - Added clean kernel plugin teardown, `SAVEPOINT`-safe nested transactions, strict contract validation, bitemporal validity & reranker alignment, atomic supersede DB state transitions, and PPR finiteness guards.
+- **Zero-Trust Armor & Post-Commit Sidecars (`security/audit_gate.py`, `security/vault.py`, `security/sanitizer.py`)**:
+  - Enforced atomic audit/approval transactions, post-commit external sidecar updates, strict `origin_trust` enforcement, and `SecretVault` initialization locking.
+- **Swarm & Plugin Hardening (`swarm/*`, `plugins/epoch_vault.py`, `plugins/roi_ledger.py`, `plugins/bootstrap_importer.py`, `plugins/hybrid_reranker.py`)**:
+  - Enforced runner limits & L0 prefix checks, atomic `ScribeAgent` writes with strict `SourceSpan` validation, grounded `ScoutAgent` citations, same-domain atomic `ArchivistAgent` transactions, OS-locked `SwarmCoordinator` heartbeats, read-only pulse paths, `EpochColdVault` CAS stub restore, `RoiLedger` pricing snapshots, BOM-safe atomic imports, and batched reranker queries.
+- **True Zero-Write Read-Only Bridges (`bridges/mcp_stdio.py`, `bridges/shinobu.py`, `bridges/star_panel.py`, `cli.py`)**:
+  - Enforced true zero-write `--read-only` MCP/DB paths, bounded wire framing, clean resource close across Shinobu/CLI/StarPanel bridges (zero `ResourceWarning`), and aligned StarPanel KPI telemetry.
+
 ## [0.3.0] - 2026-11-29 — Tri-System Cognitive Unification, Auto-Curate, Unicode v3 FTS & Adversarial Security Hardening
 
 Breaks down the runtime isolation wall between **`reiji-maigo`**, **`shinobu-core` (忍野忍)**, and **`rasen-fuukin` (螺旋风琴)** while preserving **zero hard cross-dependencies (`dependencies = []`)** and a **100% locked `L0` Prompt KV Cache**, alongside full-Unicode `v3` indexing and four-layer adversarial security hardening.
