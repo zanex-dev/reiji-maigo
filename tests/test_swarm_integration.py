@@ -461,12 +461,24 @@ class TestShinobuSwarmBridge(unittest.TestCase):
                     coord_close.assert_not_called()
 
     def test_close_shares_one_deadline_across_threads_and_coordinator(self) -> None:
+        import threading
+        import time
+
         plugin = create_plugin(load_plugins=False)
         first, second, coord = mock.Mock(), mock.Mock(), mock.Mock()
         coord.close.return_value = False
         plugin._bg_threads = [first, second]
         plugin._coordinator = coord
-        with mock.patch('reiji_maigo.bridges.shinobu.time.monotonic', side_effect=[100, 101, 102, 103]):
+        real_monotonic = time.monotonic
+        owner_tid = threading.get_ident()
+        ticks = iter((100, 101, 102, 103))
+
+        def _fake_monotonic() -> float:
+            if threading.get_ident() != owner_tid:
+                return real_monotonic()
+            return next(ticks, 103)
+
+        with mock.patch('reiji_maigo.bridges.shinobu.time.monotonic', side_effect=_fake_monotonic):
             plugin.close(timeout=4)
         first.join.assert_called_once_with(timeout=3)
         second.join.assert_called_once_with(timeout=2)
