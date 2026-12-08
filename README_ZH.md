@@ -5,10 +5,6 @@
 <h1 align="center">Reiji-Maigo (零时迷子)</h1>
 
 <p align="center">
-  <strong>纯 Python 3.15+ 零依赖双层工作记忆与双时态状态机微内核 —— 单文件 SQLite WAL、100% 锁定 L0 前缀缓存、无头三蜂异步蒸馏、四层零信任安全装甲与 7 位小数反 MemoryTax 算力经济学账本。</strong>
-</p>
-
-<p align="center">
   <a href="https://github.com/zanex-dev/reiji-maigo/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/tests-441%2F441%20passing-brightgreen" alt="Tests 441/441" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-v0.4.0-be123c" alt="Version v0.4.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-e11d48.svg" alt="License: PolyForm Noncommercial 1.0.0" /></a>
@@ -21,7 +17,23 @@
   <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="PROTOCOL_ZH.md">集成协议</a>（<a href="PROTOCOL.md">EN</a>）· <a href="AGENTS.md">架构与模块导览</a> · <a href="CHANGELOG_ZH.md">更新日志</a>
 </p>
 
+**Reiji-Maigo（零时迷子）** 给你的 AI 助手配一个**装在自己电脑里的本地长期记忆库**——不靠外部数据库，能记住你以前拍板过的方案、自动覆盖已经推翻的旧决定，而且尽量不打断对话缓存，**越用越省钱**。
+
+- **换窗口不失忆，改主意不串台**：以前聊过的关键结论能跨窗口找回来；如果你后来推翻了旧方案，旧废稿会被自动标为过期，不会和最新定稿混在一起误导 AI。
+- **零外部数据库，本地单文件即装即用**：纯靠 Python 自带标准库运行，不用装 Docker、向量库或图数据库，也不用把聊天记录传给第三方云服务。
+- **防泄密防投毒，算账明明白白**：入库前自动擦掉密码和 API Key，拦截恶意网页塞进来的假指令，还会精确统计记忆系统到底帮你省了多少钱、而不是反过来多烧 Token。
+- **快速上手**：直接跳到下方 [60 秒快速上手](#quick-start) 跑起来，或一键接入 Antigravity、Claude Code、Cursor 等 AI 工具。
+
+> **⚠️ 初代原型说明与使用边界**：
+> 1. **初代原型机（Gen-1 · `v0.4.0`）**：目前记忆读写、整理与防投毒全链路已经跑通，但它仍是**第一代摸索原型**，后续会结合真实日常使用数据**大刀阔斧地迭代重构**，并非最终定型版。
+> 2. **适用节奏与多窗并发边界**：它定位为异步个人助手的日常节奏，**不适合超长上下文大水漫灌式的工作流**；更重要的是，目前**解决不了同一工作区同时开多个窗口并并行跑执行窗导致的超高过程噪声问题**——大量交错的中间试错和过程碎屑会弄脏、稀释长期记忆的质量。前置清洗不会硬塞进当前内核，而是留给后续独立的**前置降噪过滤器（V2 Filter）**模块处理。
+> 3. 技术边界与预留插槽定义见 [集成协议（`PROTOCOL_ZH.md`）](PROTOCOL_ZH.md) 第 2 节。
+
+> 💡 **阅读提示**：分割线以上尽量用大白话讲清它能干嘛、怎么上手；分割线以下是偏深入的原理、架构与安全细节。如果看到任何没看懂的术语或机制，直接把本页或协议文件发给你的 AI 助手，让它用白话给你讲清楚就行。如果你是来接入、审计或二次开发的 **AI 编程助手 / 架构师**，请直接阅读 [AGENTS.md](AGENTS.md) 与 [PROTOCOL_ZH.md](PROTOCOL_ZH.md)。
+
 ---
+
+> **技术定位（`v0.4.0`）**：纯 Python 3.15+ 零依赖双层工作记忆与双时态状态机微内核 —— 单文件 SQLite WAL、100% 锁定 L0 前缀缓存、无头三蜂异步蒸馏、四层零信任安全装甲与 7 位小数反 MemoryTax 算力经济学账本。
 
 ## 🔒 零信任安全自证（3 秒源码验毒）
 
@@ -75,8 +87,10 @@ grep -rnE "HTTPConnection|urlopen|subprocess|socket|0\.0\.0\.0|shell=True" ./rei
    - 目前 `reiji-maigo` **完全没有使用任何稠密向量检索（Dense Vectors / Embeddings）**——不接 Chroma/Qdrant/FAISS，也不调外部 Embedding 模型，全靠确定性的 **CJK 双字 `FTS5` + 受控 `L2` 标签词表投影（`MeMo`）+ 15 行标准库 `PPR` 图扩散 + `RRF` 混合重排**。
    - 原因很直接：一是纯稠密向量的余弦相似度在工程实战里**没那么可控**（改过三次的废案和最终定稿语义极近，很容易一起捞出来污染上下文，出了错也极难归因调优）；二是实话实说，**我自己目前对稠密向量检索的深水区也还没彻底摸透**——没吃透的东西绝不为了蹭概念硬塞进核心底座当黑盒。
    - 正因如此，我们在 `ReijiKernel` 里专门预留了干净的 **`register_providers("reranker", ...)` 插件插槽**：底座永远保持 100% 透明可控，未来等真正有把握或有极限语义需求时，随时可以用独立外挂插件把向量重排无损叠加上去。
-2. **第一版摸索阶段声明（起点而非终局形态）**：
-   - 当前版本只是把这套「双层记忆池 + 双时态撤销 + 无头三蜂 + 反记忆税」设想跑通的**第一代试验性原型（Exploratory v0.2）**，尚处于边用边收集真实实验数据的摸索阶段，**绝不代表最终定型产物**；后续蒸馏策略、衰减参数乃至局部结构都会根据实战反馈持续大刀阔斧迭代。
+2. **第一代摸索阶段声明（`v0.4.0` · 起点而非终局形态）**：
+   - 当前版本（`v0.4.0`）只是把这套「双层记忆池 + 双时态撤销 + 无头三蜂 + 反记忆税」设想跑通的**第一代试验性原型（Generation 1）**，尚处于边用边收集真实实验数据的摸索阶段，**绝不代表最终定型产物**；后续蒸馏策略、衰减参数乃至局部结构都会根据实战反馈持续大刀阔斧迭代。
+3. **多窗并发高噪声边界（预留 V2 独立 `Filter / Denoiser`）**：
+   - 初代定位为异步个人助手记忆内核，**目前尚压不住同一工作区多窗口并行开执行窗带来的高并发噪声**（交错的中间轮次与过程日志会稀释 `ActivePool` 热池与归档记忆卡的信噪比）。我们不会把黑盒清洗逻辑硬塞进微内核，该能力已按 [`PROTOCOL_ZH.md`](PROTOCOL_ZH.md) 中的非目标与扩展契约，预留给后续独立的 **V2 `Filter / Denoiser`** 模块解决。
 
 ---
 
@@ -159,6 +173,8 @@ flowchart TB
 ```
 
 ---
+
+<a id="quick-start"></a>
 
 ## 🚀 60 秒快速上手
 

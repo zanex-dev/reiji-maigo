@@ -5,10 +5,6 @@
 <h1 align="center">Reiji-Maigo (零时迷子)</h1>
 
 <p align="center">
-  <strong>Zero-Dependency Two-Tier Working Memory &amp; Bitemporal State Microkernel in Pure Python 3.15+ Stdlib — Single-File SQLite WAL, 100% Locked L0 Prefix Cache, Headless Three-Bee Swarm, Four-Layer Zero-Trust Armor, and 7-Decimal Anti-MemoryTax Ledger.</strong>
-</p>
-
-<p align="center">
   <a href="https://github.com/zanex-dev/reiji-maigo/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/tests-441%2F441%20passing-brightgreen" alt="Tests 441/441" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-v0.4.0-be123c" alt="Version v0.4.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-e11d48.svg" alt="License: PolyForm Noncommercial 1.0.0" /></a>
@@ -21,7 +17,23 @@
   <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="PROTOCOL.md">Protocol</a> (<a href="PROTOCOL_ZH.md">中文</a>) · <a href="AGENTS.md">Architecture &amp; Agent Map</a> · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
+**Reiji-Maigo (零时迷子)** gives your AI assistant a **local long-term memory bank on your own computer** — no external database to set up, remembers past decisions while automatically replacing ones you later changed your mind on, and avoids busting your prompt cache so it **saves money as you use it**.
+
+- **Remembers Across Sessions Without Mixing Old & New**: Brings back key decisions when you switch chat windows, and automatically retires superseded plans so outdated drafts stop confusing your AI.
+- **No External Databases, Single-File Local Storage**: Runs purely on Python's built-in standard library with one local file — no Docker, no vector database, and no third-party memory cloud required.
+- **Built-In Privacy, Anti-Poisoning & Cost Ledger**: Scrubs API keys and secrets before saving, blocks untrusted web or tool outputs from rewriting authoritative memory, and tracks whether memory actually saves money instead of burning extra tokens.
+- **Quick Start**: Jump straight to [60-Second Quick Start](#quick-start) below to install it locally and connect it to Antigravity, Claude Code, or Cursor.
+
+> **⚠️ Early Prototype & Usage Boundaries**:
+> 1. **Generation-1 Prototype (`v0.4.0`)**: The full memory pipeline works today, but this is still an **early first-generation prototype** — expect major iteration and refactoring as real daily usage shows what needs to evolve.
+> 2. **Best Fit & Multi-Window Noise Limit**: Built for an asynchronous personal-assistant pace, **not for giant, dump-everything long-context workflows**. In particular, it **cannot yet solve the heavy process noise when multiple chat and execution windows run in parallel inside the same workspace** — interleaved trial-and-error fragments and noisy tool logs will muddy and dilute long-term memory quality. Upstream cleaning is intentionally left to a separate future **V2 Filter / Denoiser** module rather than stuffed into the core.
+> 3. For the exact technical boundaries and reserved extension slots, see Section 2 of [`PROTOCOL.md`](PROTOCOL.md).
+
+> 💡 **Reading Tip**: Everything above the divider is written in plain language so you can quickly see what this does and how to try it. Below the divider are deeper architecture, protocol, and security details. If any term or mechanism feels unfamiliar, just ask your AI assistant to explain it in plain English. If you are an **AI coding agent or system integrator**, jump straight to [AGENTS.md](AGENTS.md) and [PROTOCOL.md](PROTOCOL.md).
+
 ---
+
+> **Technical Profile (`v0.4.0`)**: Zero-Dependency Two-Tier Working Memory & Bitemporal State Microkernel in Pure Python 3.15+ Stdlib — Single-File SQLite WAL, 100% Locked L0 Prefix Cache, Headless Three-Bee Swarm, Four-Layer Zero-Trust Armor, and 7-Decimal Anti-MemoryTax Ledger.
 
 ## 🔒 Zero-Trust Security Self-Verification (Audit in 3 Seconds)
 
@@ -75,8 +87,10 @@ Named after the *Midnight Lost Child* (**零时迷子**) — the treasure tool t
    - Right now, `reiji-maigo` uses **zero dense vector embeddings** — no Chroma, no Qdrant, no FAISS, and no external embedding APIs. Retrieval runs purely on deterministic **CJK-Bigram `FTS5` + Controlled `L2` Tag Projection (`MeMo`) + 15-Line `Personalized PageRank` + `RRF`**.
    - Why? First, pure cosine similarity over dense vectors is notoriously hard to control and debug when superseded drafts and active decisions share nearly identical wording. Second — **to be completely upfront** — I haven't mastered the failure modes of dense-vector retrieval deeply enough yet to feel comfortable baking an opaque black box into the core kernel.
    - Instead of bolting on vector tech I don't fully control just for buzzwords, `ReijiKernel` keeps the core 100% deterministic and exposes a clean **`register_providers("reranker", ...)` plugin slot** — so optional dense/hybrid embedding rerankers can be mounted externally in the future without touching a single line of the microkernel.
-2. **First Exploratory Prototype (`v0.2` — Not the Final Form)**:
+2. **First Exploratory Prototype (`v0.4.0` — Not the Final Form)**:
    - Treat this release as **an early-stage experimental prototype (Generation 1)** built to test these architectural hypotheses under real daily workloads. Prompt heuristics, decay thresholds, and plugin boundaries will evolve significantly once real longitudinal telemetry comes in — **this is our starting line of exploration, not a finished monument.**
+3. **Multi-Window Concurrency Noise Boundary (V2 `Filter / Denoiser` Slot)**:
+   - Generation 1 is scoped for asynchronous personal-assistant workflows. When **multiple chat and execution windows run concurrently inside the same workspace**, interleaved intermediate turns and tool logs generate high upstream noise that can dilute `ActivePool` and archived `MemoryCard` signal-to-noise ratio. Rather than baking opaque heuristics into the microkernel, upstream denoising is intentionally deferred to an independent **V2 `Filter / Denoiser`** module along the boundary reserved in [`PROTOCOL.md`](PROTOCOL.md).
 
 ---
 
@@ -159,6 +173,8 @@ flowchart TB
 ```
 
 ---
+
+<a id="quick-start"></a>
 
 ## 🚀 60-Second Quick Start
 
