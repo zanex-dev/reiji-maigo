@@ -1,7 +1,7 @@
 # AGENTS.md — `reiji-maigo` 零依赖记忆微内核开发约定
 
 ## 1. 架构定位与硬边界
-- **微内核底座（白帽开源）**：`reiji_maigo` 核心仅依赖 Python 3.15+ 标准库（`dependencies = []`），遵循 `PolyForm-Noncommercial-1.0.0` 非商用许可。
+- **微内核底座（非商业源码可见）**：`reiji_maigo` 核心仅依赖 Python 3.15+ 标准库（`dependencies = []`），遵循 `PolyForm-Noncommercial-1.0.0` 非商用许可。
 - **物理洁净红线**：源码、测试与文档严禁写入本机绝对路径或任何私有扩展包名称；外部能力一律通过 `entry_points("reiji_maigo.plugins")` 单向注入。
 - **插件容错隔离**：所有插件通过 `ReijiKernel` 加载并受环境变量控制；任一插件加载或钩子执行异常不得影响微内核与其他插件运行。
 

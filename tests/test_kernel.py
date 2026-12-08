@@ -397,7 +397,8 @@ class TestReijiKernel(unittest.TestCase):
     def test_pyproject_metadata_contract(self) -> None:
         pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
         text = pyproject_path.read_text(encoding="utf-8")
-        self.assertIn('license = { text = "PolyForm-Noncommercial-1.0.0" }', text)
+        self.assertIn('license = "PolyForm-Noncommercial-1.0.0"', text)
+        self.assertIn('license-files = ["LICENSE"]', text)
         self.assertIn("dependencies = []", text)
         self.assertIn('reiji = "reiji_maigo.cli:main"', text)
         self.assertIn('[project.entry-points."shinobu.plugins"]', text)

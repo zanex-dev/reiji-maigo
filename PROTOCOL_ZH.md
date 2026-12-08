@@ -1,13 +1,15 @@
 # 零时迷子（`reiji-maigo`）集成协议与核心契约规范
 
-[English](PROTOCOL.md) | **简体中文** | [中文自述](README_ZH.md) | [架构与模块导览](AGENTS.md) | [更新日志](CHANGELOG_ZH.md)
+<p align="center">
+  <a href="PROTOCOL.md">English</a> · <strong>简体中文</strong> · <a href="README_ZH.md">中文自述</a> · <a href="AGENTS.md">架构与模块导览</a> · <a href="CHANGELOG_ZH.md">更新日志</a> · <a href="LICENSE">许可证</a>
+</p>
+
+> **契约基线**：`reiji-maigo` **`v0.4.0`** · **作者**：[`琢玹 (zanex-dev)`](https://github.com/zanex-dev) · **源仓**：[`zanex-dev/reiji-maigo`](https://github.com/zanex-dev/reiji-maigo) · **运行环境**：Python `>=3.15`（`dependencies = []`，可选原生 Win32 `ctypes`） · **CLI**：`reiji`（`python -m reiji_maigo`）
+> **双许可边界**：本仓公开协议规范文档（`*PROTOCOL*.md`）按纯 [MIT](https://spdx.org/licenses/MIT.html) 条款开放，复制或再分发本协议规范、模板及其实质部分时须保留版权与许可声明。除上述白名单及自带声明的第三方材料外，其余全部文件均受 **`PolyForm-Noncommercial-1.0.0`** 非商业源码可见许可（[`LICENSE`](LICENSE)）约束；超出 Permitted Purpose 的使用须事先取得 zanex-dev 书面授权。
+> **MIT 署名**：Copyright (c) 2026 zanex-dev。再分发时须保留版权与许可声明。
 
 | 属性 | 规范值 |
 |---|---|
-| **包名 / 版本** | `reiji-maigo` `v0.4.0` |
-| **运行基线** | Python `>= 3.15` · `dependencies = []`（100% Python 标准库 + 可选原生 Win32 `ctypes`） |
-| **开源许可** | `PolyForm-Noncommercial-1.0.0` |
-| **CLI 入口** | `reiji`（`python -m reiji_maigo`） |
 | **插件入口点组** | `entry_points("reiji_maigo.plugins")`（内置 7 大可选自举插件） |
 | **SQLite Schema 版本** | `CURRENT_SCHEMA_VERSION = 3`（`PRAGMA user_version` + `schema_migrations` 台账） |
 

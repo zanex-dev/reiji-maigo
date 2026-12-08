@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,10 +7,11 @@ name = "reiji-maigo"
 version = "0.4.0"
 description = "Zero-dependency temporal memory microkernel, immutable data contracts, and fault-isolated plugin foundation."
 readme = "README.md"
-license = { text = "PolyForm-Noncommercial-1.0.0" }
+license = "PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.15"
 authors = [
-    { name = "zanex", email = "310354113+zanex-dev@users.noreply.github.com" }
+    { name = "zanex-dev", email = "310354113+zanex-dev@users.noreply.github.com" }
 ]
 keywords = [
     "reiji-maigo",
@@ -50,6 +51,7 @@ reiji_maigo = "reiji_maigo.bridges.star_panel:create_plugin"
 [project.urls]
 Homepage = "https://github.com/zanex-dev/reiji-maigo"
 Repository = "https://github.com/zanex-dev/reiji-maigo"
+Author = "https://github.com/zanex-dev"
 Issues = "https://github.com/zanex-dev/reiji-maigo/issues"
 
 [tool.setuptools.packages.find]

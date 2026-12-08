@@ -388,7 +388,8 @@ class TestFinalFlagshipGate(unittest.TestCase):
         self.assertIn("reiji bench", readme_text)
 
         pyproject_raw = pyproject_path.read_text(encoding="utf-8")
-        self.assertIn('license = { text = "PolyForm-Noncommercial-1.0.0" }', pyproject_raw)
+        self.assertIn('license = "PolyForm-Noncommercial-1.0.0"', pyproject_raw)
+        self.assertIn('license-files = ["LICENSE"]', pyproject_raw)
         self.assertIn('version = "0.4.0"', pyproject_raw)
         self.assertIn('readme = "README.md"', pyproject_raw)
 
@@ -397,7 +398,8 @@ class TestFinalFlagshipGate(unittest.TestCase):
         self.assertEqual(project["version"], "0.4.0")
         self.assertEqual(project["readme"], "README.md")
         self.assertEqual(project["dependencies"], [])
-        self.assertEqual(project["license"], {"text": "PolyForm-Noncommercial-1.0.0"})
+        self.assertEqual(project["license"], "PolyForm-Noncommercial-1.0.0")
+        self.assertEqual(project["license-files"], ["LICENSE"])
         reiji_eps = project["entry-points"]["reiji_maigo.plugins"]
         self.assertEqual(set(reiji_eps.keys()), EXPECTED_BUILTIN_PLUGINS)
 

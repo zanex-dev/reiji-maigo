@@ -1,13 +1,15 @@
 # Reiji-Maigo (`reiji-maigo`) Integration Protocol & Contract Specification
 
-**English** | [简体中文](PROTOCOL_ZH.md) | [README](README.md) | [Architecture & Agent Map](AGENTS.md) | [Changelog](CHANGELOG.md)
+<p align="center">
+  <strong>English</strong> · <a href="PROTOCOL_ZH.md">简体中文</a> · <a href="README.md">README</a> · <a href="AGENTS.md">Architecture &amp; Agent Map</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="LICENSE">License</a>
+</p>
+
+> **Contract Baseline**: `reiji-maigo` **`v0.4.0`** · **Author**: [`zanex-dev`](https://github.com/zanex-dev) · **Repo**: [`zanex-dev/reiji-maigo`](https://github.com/zanex-dev/reiji-maigo) · **Runtime**: Python `>=3.15` (`dependencies = []`, optional Win32 `ctypes`) · **CLI**: `reiji` (`python -m reiji_maigo`)
+> **License Boundary**: Public protocol specifications (`*PROTOCOL*.md`) are licensed under [MIT](https://spdx.org/licenses/MIT.html); retain the copyright and permission notice when copying or redistributing this specification, its templates, or substantial portions thereof. Except for this whitelist and third-party materials with their own notices, all other files remain under the **`PolyForm-Noncommercial-1.0.0`** Noncommercial Source-Available license ([`LICENSE`](LICENSE)); uses outside its Permitted Purpose require prior written authorization from zanex-dev.
+> **MIT Notice**: Copyright (c) 2026 zanex-dev. Retain the copyright and permission notice when redistributing.
 
 | Property | Value |
 |---|---|
-| **Package / Version** | `reiji-maigo` `v0.4.0` |
-| **Runtime Baseline** | Python `>= 3.15` · `dependencies = []` (100% Python Standard Library + optional Win32 `ctypes`) |
-| **License** | `PolyForm-Noncommercial-1.0.0` |
-| **CLI Entrypoint** | `reiji` (`python -m reiji_maigo`) |
 | **Plugin Entry-Point Group** | `entry_points("reiji_maigo.plugins")` (7 built-in optional plugins) |
 | **SQLite Schema Version** | `CURRENT_SCHEMA_VERSION = 3` (`PRAGMA user_version` + `schema_migrations`) |
 
