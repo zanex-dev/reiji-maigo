@@ -6,6 +6,15 @@ All notable changes to **`reiji-maigo`** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added & Documentation
+- **Bilingual Integration Protocol Contracts (`PROTOCOL.md`, `PROTOCOL_ZH.md`)**: Published authoritative bilingual integration contracts defining clean-room boundaries, plugin hooks, and extension slots.
+- **License, Metadata & Bilingual README Polish (`LICENSE`, `pyproject.toml`, `README.md`, `README_ZH.md`)**: Aligned PolyForm NC 1.0 core + MIT protocol boundary declarations with PEP 639 metadata, added plain-language bilingual intros, Gen-1 multi-window noise boundaries, AI reading guides, and live GitHub Actions CI badges.
+
+### Fixed & CI
+- **Bridge Close Boundary & CI Reliability**: Avoided redundant monotonic clock calls on zero-budget `shinobu` bridge close, isolated GC and monotonic mocks in deadline tests, resolved relative SQLite URI temp directories across OSes, and added `workflow_dispatch` to `.github/workflows/ci.yml`.
+
 ## [0.4.0] - 2026-12-07 — Python 3.15+ Baseline, Full-Stack Wave 1–5 Hardening, Thermal Sync Flight State Machine & De-Hardcoded Bench Ablation
 
 Elevates **`reiji-maigo`** to a modern **Python `>= 3.15` zero-dependency (`dependencies = []`)** baseline (GitHub Actions `v7`), completes a six-wave end-to-end audit across transactional atomicity, zero-write read-only paths, and swarm/bridge safety, and ships **Wave 6A/6B** upgrades to `thermal_sync` and `bench_harness` (**`441` dual-mode tests passing with `-W error::ResourceWarning`**).

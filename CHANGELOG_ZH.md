@@ -6,6 +6,15 @@
 
 日志格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0 (SemVer)](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增与文档
+- **双语集成协议契约（`PROTOCOL.md`、`PROTOCOL_ZH.md`）**：发布中英双语集成协议契约，明确洁净室边界、插件钩子与预留扩展槽位。
+- **许可元数据与双语 README 完善（`LICENSE`、`pyproject.toml`、`README.md`、`README_ZH.md`）**：对齐 PolyForm NC 1.0 核心 + MIT 协议边界声明与 PEP 639 元数据，补充双语白话导读、一代多窗噪音边界、AI 阅读指引及实时 GitHub Actions CI 徽章。
+
+### 修复与 CI
+- **桥接关闭边界与 CI 稳定性**：避免 `shinobu` 桥在零预算关闭时多余调用单调时钟，隔离截止时间测试中的 GC 与时钟桩，兼容跨平台相对路径 SQLite URI 临时目录测试，并在 `.github/workflows/ci.yml` 增加 `workflow_dispatch` 触发器。
+
 ## [0.4.0] - 2026-12-07 — Python 3.15+ 基线升级、Wave 1–5 全栈事务与安全加固、热同步飞行状态机与去硬编码靶场消融
 
 将 **`reiji-maigo`（零时迷子）** 正式升级至现代 **Python `>= 3.15` 零第三方依赖（`dependencies = []`）** 基线（同步升级 GitHub Actions `v7`），完成 Wave 1–5 全链路事务原子性、零写入只读路径与三蜂/桥接安全加固，并交付 **Wave 6A/6B** 能力升级（裸核与全插件双模 **`441` 项单测在 `-W error::ResourceWarning` 下全绿通过**）。

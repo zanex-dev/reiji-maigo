@@ -5,6 +5,7 @@
 <h1 align="center">Reiji-Maigo (零时迷子)</h1>
 
 <p align="center">
+  <a href="https://github.com/zanex-dev/reiji-maigo/actions/workflows/ci.yml"><img src="https://github.com/zanex-dev/reiji-maigo/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/zanex-dev/reiji-maigo/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/tests-441%2F441%20passing-brightgreen" alt="Tests 441/441" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-v0.4.0-be123c" alt="Version v0.4.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-e11d48.svg" alt="License: PolyForm Noncommercial 1.0.0" /></a>
